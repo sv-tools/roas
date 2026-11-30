@@ -360,11 +360,13 @@ impl Conversion {
         for (at, source, channel_key, map, item, is_reusable) in places {
             // A channel that names another is converted as the two of
             // them together, so what it says itself is a destination
-            // like anything else — unless the naming cannot be
-            // followed, in which case nothing of it survives.
+            // like anything else — unless it stays a Reference Object
+            // (a bare reusable alias, or a naming that cannot be
+            // followed), in which case no operations are emitted for it.
             let merged_item;
             let item = match &item.reference {
                 None => item,
+                Some(_) if is_reusable && !has_channel_siblings(item) => continue,
                 Some(_) => match merged(item, &reusable) {
                     Some(item) => {
                         merged_item = item;
@@ -409,19 +411,20 @@ impl Conversion {
         // channel, so that is where their names have to be unique — and
         // a pointer at one has to know the name before anything moves.
         let mut message_keys = BTreeMap::new();
-        for (source, item) in document
+        for (source, item, is_reusable) in document
             .channels
             .iter()
-            .map(|(address, item)| (format!("#/channels/{address}"), item))
+            .map(|(address, item)| (format!("#/channels/{address}"), item, false))
             .chain(
                 reusable
                     .iter()
-                    .map(|(name, item)| (format!("#/components/channels/{name}"), item)),
+                    .map(|(name, item)| (format!("#/components/channels/{name}"), item, true)),
             )
         {
             let merged_item;
             let item = match &item.reference {
                 None => item,
+                Some(_) if is_reusable && !has_channel_siblings(item) => continue,
                 Some(_) => match merged(item, &reusable) {
                     Some(item) => {
                         merged_item = item;
@@ -468,20 +471,27 @@ impl Conversion {
                     format!("#/channels/{address}"),
                     channel_keys[address].clone(),
                     item,
+                    false,
                 )
             })
-            .chain(
-                reusable.iter().map(|(name, item)| {
-                    (format!("#/components/channels/{name}"), name.clone(), item)
-                }),
-            )
-            // A channel this conversion cannot follow stays a Reference
-            // Object, parameters and all, so there is nothing of its to
-            // keep anywhere. For one that is inlined, include inherited
-            // parameters from the referenced chain alongside its own.
-            .filter_map(|(source, key, item)| {
+            .chain(reusable.iter().map(|(name, item)| {
+                (
+                    format!("#/components/channels/{name}"),
+                    name.clone(),
+                    item,
+                    true,
+                )
+            }))
+            // A channel that stays a Reference Object — a bare reusable
+            // alias, or a naming this conversion cannot follow — keeps no
+            // parameters of its own. For one that is inlined, include
+            // inherited parameters from the referenced chain alongside its
+            // own.
+            .filter_map(|(source, key, item, is_reusable)| {
                 if item.reference.is_none() {
                     Some((source, key, Cow::Borrowed(&item.parameters)))
+                } else if is_reusable && !has_channel_siblings(item) {
+                    None
                 } else {
                     merged(item, &reusable).map(|named| (source, key, Cow::Owned(named.parameters)))
                 }
@@ -970,6 +980,14 @@ impl Conversion {
         item: v2_6::ChannelItem,
     ) -> (RefOr<v3_0::Channel>, Vec<(String, RefOr<v3_0::Operation>)>) {
         if let Some(reference) = &item.reference {
+            let has_siblings = has_channel_siblings(&item);
+            // A reusable channel has no address of its own, so a bare
+            // `$ref` with no sibling fields stays a Reference Object
+            // without inlining what it names.
+            if place.address.is_none() && !has_siblings {
+                let reference = self.rewrite(at, reference);
+                return (RefOr::Reference(Reference { reference }), Vec::new());
+            }
             // A v3 channel keeps its address, and a Reference Object
             // cannot carry one — so what the reference names is copied
             // in, where this conversion can reach it, together with
@@ -985,18 +1003,7 @@ impl Conversion {
             }
             // Out of reach, so a Reference Object it stays — and a
             // Reference Object is `$ref` alone.
-            if item.publish.is_some()
-                || item.subscribe.is_some()
-                || item.description.is_some()
-                || item.deprecated.is_some()
-                || item.bindings.is_some()
-                || item
-                    .extensions
-                    .as_ref()
-                    .is_some_and(|e| e.keys().any(|k| crate::common::extensions::is_extension(k)))
-                || !item.parameters.is_empty()
-                || !item.servers.is_empty()
-            {
+            if has_siblings {
                 self.note(at, NoteKind::ChannelReferenceSiblingsDropped);
             }
             let reference = self.rewrite(at, reference);
@@ -1891,6 +1898,21 @@ fn overlay_channel(mut base: v2_6::ChannelItem, top: &v2_6::ChannelItem) -> v2_6
     }
     base.reference = None;
     base
+}
+
+/// Whether a v2.6 channel item carries any fields beside its `$ref`.
+fn has_channel_siblings(item: &v2_6::ChannelItem) -> bool {
+    item.publish.is_some()
+        || item.subscribe.is_some()
+        || item.description.is_some()
+        || item.deprecated.is_some()
+        || item.bindings.is_some()
+        || item
+            .extensions
+            .as_ref()
+            .is_some_and(|e| e.keys().any(|k| crate::common::extensions::is_extension(k)))
+        || !item.parameters.is_empty()
+        || !item.servers.is_empty()
 }
 
 /// A channel that names another, as the two of them together.
@@ -3972,6 +3994,84 @@ mod tests {
         assert!(
             notes.iter().any(|n| n.contains("#.servers.sock")),
             "expected note for stripped scheme: {notes:?}"
+        );
+        document_is_valid(&document);
+    }
+
+    #[test]
+    fn bare_component_channel_ref_is_preserved_without_inlining() {
+        let (document, notes) = convert_json(json!({
+            "asyncapi": "2.6.0",
+            "info": { "title": "T", "version": "1" },
+            "channels": {
+                "a/b": { "description": "root channel" }
+            },
+            "components": {
+                "channels": {
+                    "alias": { "$ref": "#/components/channels/shared" },
+                    "rootAlias": { "$ref": "#/channels/a~1b" },
+                    "withSibling": {
+                        "$ref": "#/components/channels/shared",
+                        "description": "override"
+                    },
+                    "shared": {
+                        "description": "the real one",
+                        "publish": {
+                            "operationId": "sharedOp",
+                            "message": { "name": "SharedMsg" }
+                        },
+                        "parameters": {
+                            "id": { "schema": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        }));
+
+        let components = document.components.as_ref().expect("components");
+        // Bare component channel aliases stay Reference Objects (rewriting moved root keys).
+        assert_eq!(
+            components.channels["alias"]
+                .reference()
+                .map(|r| r.reference.as_str()),
+            Some("#/components/channels/shared"),
+        );
+        assert_eq!(
+            components.channels["rootAlias"]
+                .reference()
+                .map(|r| r.reference.as_str()),
+            Some("#/channels/a_b"),
+        );
+        // No ChannelReferenceInlined note for the bare alias, and the target's
+        // operationId is not stolen by the alias.
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.starts_with("#.components.channels.alias:")),
+            "unexpected note for bare alias: {notes:?}"
+        );
+        assert!(components.operations.contains_key("sharedOp"));
+        assert_eq!(
+            components.operations["sharedOp"]
+                .item()
+                .expect("inline")
+                .channel
+                .reference,
+            "#/components/channels/shared",
+        );
+
+        // A component channel `$ref` WITH sibling fields still inlines so the
+        // siblings are preserved.
+        let with_sibling = components.channels["withSibling"]
+            .item()
+            .expect("inlined because of sibling");
+        assert_eq!(with_sibling.description.as_deref(), Some("override"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("#.components.channels.withSibling:")
+                    && n.contains("copied in")),
+            "expected inlining note for withSibling: {notes:?}"
         );
         document_is_valid(&document);
     }
