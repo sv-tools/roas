@@ -25,7 +25,7 @@ Both forms are `Clone` so a single fetcher can be registered for both `http://` 
 
 ```toml
 [dependencies]
-roas-http-fetcher = { version = "0.4", features = ["yaml"] }
+roas-http-fetcher = { version = "0.5", features = ["yaml"] }
 ```
 
 ## Usage
