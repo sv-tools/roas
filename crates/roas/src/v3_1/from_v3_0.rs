@@ -22,7 +22,8 @@
 //!    * Schema `format: binary` properties inside `multipart/*` content
 //!      become `contentMediaType: application/octet-stream` (the
 //!      `format` keyword is dropped).
-//!    * Schema `type: string, format: base64` anywhere becomes
+//!    * Schema `type: string, format: base64` (and `format: byte` when
+//!      `contentEncoding` is absent) anywhere becomes
 //!      `type: string, contentEncoding: base64`.
 //!    * `application/octet-stream` body schema
 //!      `{type: string, format: binary}` becomes the empty schema
@@ -103,6 +104,13 @@ enum Pos {
     /// `properties`, `components.schemas`). Each entry's value is a
     /// schema.
     SchemaMap,
+    /// The current value is a user-keyed map of OpenAPI objects
+    /// (`content`, `parameters`, `responses`, `requestBodies`,
+    /// `headers`, `callbacks`) whose entry keys may legitimately start
+    /// with `x-` (for example a header `x-request-id` or a component
+    /// parameter `x-trace`). Every entry's value is walked generically
+    /// instead of skipping `x-*` keys as Specification Extensions.
+    KeyedMap,
     /// The current value is a `Link` Object. Its `parameters` and
     /// `requestBody` fields hold arbitrary JSON (free-form
     /// runtime-expression maps and bodies) and must not be walked.
@@ -134,6 +142,11 @@ fn walk(value: &mut Value, pos: Pos) {
             Pos::SchemaMap => {
                 for (_, v) in obj.iter_mut() {
                     walk(v, Pos::Schema);
+                }
+            }
+            Pos::KeyedMap => {
+                for (_, v) in obj.iter_mut() {
+                    walk(v, Pos::Generic);
                 }
             }
             Pos::Link => walk_link_object(obj),
@@ -225,6 +238,17 @@ fn walk_generic_object(obj: &mut Map<String, Value>) {
             // `links` is a map of named Link Objects. Both
             // `components.links` and `Response.links` use this key.
             "links" => walk(v, Pos::LinkMap),
+            // User-keyed maps whose entry keys may start with `x-`
+            // (e.g. `headers["x-request-id"]`, `components.parameters["x-trace"]`).
+            // `parameters` on Operation / PathItem is an array, so only
+            // objects enter `Pos::KeyedMap`.
+            "content" | "parameters" | "responses" | "requestBodies" | "headers" | "callbacks" => {
+                if v.is_object() {
+                    walk(v, Pos::KeyedMap);
+                } else {
+                    walk(v, Pos::Generic);
+                }
+            }
             // ExampleObject's instance value, and the
             // example / examples carriers on MediaType / Parameter /
             // Header. Either an instance value, or a map of
@@ -374,10 +398,11 @@ fn normalize_example_to_examples(obj: &mut Map<String, Value>) {
     obj.insert("examples".into(), Value::Array(vec![example]));
 }
 
-/// `type: string, format: base64` → `type: string,
+/// `type: string, format: base64` (and `format: byte` when
+/// `contentEncoding` is absent) → `type: string,
 /// contentEncoding: base64`. v3.1 follows JSON Schema 2020-12, which
-/// dropped the OAS-only `format: base64` in favour of the standard
-/// `contentEncoding` keyword.
+/// prefers the standard `contentEncoding` keyword over OAS 3.0's
+/// `format: byte` / `format: base64`.
 ///
 /// Accepts both the bare-string `type: "string"` form and the array
 /// form `type: ["string", "null"]` produced upstream by
@@ -386,11 +411,17 @@ fn normalize_base64_format(obj: &mut Map<String, Value>) {
     if !type_includes_string(obj) {
         return;
     }
-    if obj.get("format").and_then(|v| v.as_str()) != Some("base64") {
-        return;
+    match obj.get("format").and_then(|v| v.as_str()) {
+        Some("base64") => {
+            obj.remove("format");
+            obj.insert("contentEncoding".into(), Value::String("base64".into()));
+        }
+        Some("byte") if !obj.contains_key("contentEncoding") => {
+            obj.remove("format");
+            obj.insert("contentEncoding".into(), Value::String("base64".into()));
+        }
+        _ => {}
     }
-    obj.remove("format");
-    obj.insert("contentEncoding".into(), Value::String("base64".into()));
 }
 
 fn type_includes_string(obj: &Map<String, Value>) -> bool {
@@ -416,19 +447,34 @@ fn type_includes_string(obj: &Map<String, Value>) -> bool {
 ///   round-trips cleanly: `{}` deserializes as `Schema::Empty`
 ///   (added in PR #117) instead of being normalised to
 ///   `{type: object}` by `ObjectSchema::default()`.
-fn walk_content_aware(value: &mut Value) {
-    walk_content_aware_with(value, /* in_link = */ false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentCtx {
+    Generic,
+    KeyedMap,
+    Link,
 }
 
-fn walk_content_aware_with(value: &mut Value, in_link: bool) {
+fn walk_content_aware(value: &mut Value) {
+    walk_content_aware_with(value, ContentCtx::Generic);
+}
+
+fn walk_content_aware_with(value: &mut Value, ctx: ContentCtx) {
     match value {
         Value::Object(obj) => {
+            if ctx == ContentCtx::KeyedMap {
+                for (_, v) in obj.iter_mut() {
+                    walk_content_aware_with(v, ContentCtx::Generic);
+                }
+                return;
+            }
             // The `content` key on a Link is a property name, not the
             // OAS Content Map; in fact Link doesn't define `content`
             // at all, but a free-form `Link.requestBody` could
             // contain one. Skip the rewrite entirely while inside a
             // Link.
-            if !in_link && let Some(Value::Object(content)) = obj.get_mut("content") {
+            if ctx == ContentCtx::Generic
+                && let Some(Value::Object(content)) = obj.get_mut("content")
+            {
                 rewrite_content_map(content);
             }
             for (k, v) in obj.iter_mut() {
@@ -438,7 +484,7 @@ fn walk_content_aware_with(value: &mut Value, in_link: bool) {
                 if is_extension_key(k) {
                     continue;
                 }
-                if in_link {
+                if ctx == ContentCtx::Link {
                     // Link's `parameters` (map of arbitrary JSON) and
                     // `requestBody` (free-form) are opaque payloads.
                     if matches!(k.as_str(), "parameters" | "requestBody") {
@@ -446,7 +492,7 @@ fn walk_content_aware_with(value: &mut Value, in_link: bool) {
                     }
                     // Other Link fields (server, description) are
                     // walked normally — no Link entries below them.
-                    walk_content_aware_with(v, false);
+                    walk_content_aware_with(v, ContentCtx::Generic);
                     continue;
                 }
                 // Skip instance-valued payloads — a user-supplied
@@ -464,17 +510,30 @@ fn walk_content_aware_with(value: &mut Value, in_link: bool) {
                 if k == "links" {
                     if let Value::Object(map) = v {
                         for (_, entry) in map.iter_mut() {
-                            walk_content_aware_with(entry, true);
+                            walk_content_aware_with(entry, ContentCtx::Link);
                         }
                     }
                     continue;
                 }
-                walk_content_aware_with(v, false);
+                if matches!(
+                    k.as_str(),
+                    "content"
+                        | "parameters"
+                        | "responses"
+                        | "requestBodies"
+                        | "headers"
+                        | "callbacks"
+                ) && v.is_object()
+                {
+                    walk_content_aware_with(v, ContentCtx::KeyedMap);
+                    continue;
+                }
+                walk_content_aware_with(v, ContentCtx::Generic);
             }
         }
         Value::Array(arr) => {
             for v in arr.iter_mut() {
-                walk_content_aware_with(v, in_link);
+                walk_content_aware_with(v, ctx);
             }
         }
         _ => {}
@@ -2111,5 +2170,103 @@ mod tests {
             value["components"]["schemas"]["Obj"]["propertyNames"],
             serde_json::json!(false)
         );
+    }
+
+    #[test]
+    fn keyed_maps_walk_entries_whose_names_start_with_x_dash() {
+        let v30: V30Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.0.4",
+            "info": { "title": "T", "version": "1.0" },
+            "paths": {
+                "/ping": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "x-request-id": {
+                                        "schema": { "type": "string", "nullable": true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "parameters": {
+                    "x-trace": {
+                        "name": "x-trace",
+                        "in": "header",
+                        "schema": { "type": "string", "nullable": true }
+                    }
+                },
+                "requestBodies": {
+                    "x-upload": {
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "file": { "type": "string", "format": "binary" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let v31 = V31Spec::try_from(v30).unwrap();
+        let v = serde_json::to_value(&v31).unwrap();
+        assert_eq!(
+            v["paths"]["/ping"]["get"]["responses"]["200"]["headers"]["x-request-id"]["schema"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        assert_eq!(
+            v["components"]["parameters"]["x-trace"]["schema"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        assert_eq!(
+            v["components"]["requestBodies"]["x-upload"]["content"]["multipart/form-data"]["schema"]
+                ["properties"]["file"]["contentMediaType"],
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn byte_format_migrates_to_content_encoding_base64_when_absent() {
+        let v30: V30Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.0.4",
+            "info": { "title": "T", "version": "1.0" },
+            "paths": {},
+            "components": {
+                "schemas": {
+                    "Blob": { "type": "string", "format": "byte" },
+                    "NullableBlob": { "type": "string", "format": "byte", "nullable": true },
+                    "AlreadyEncoded": {
+                        "type": "string",
+                        "format": "byte",
+                        "contentEncoding": "base64url"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let v31 = V31Spec::try_from(v30).unwrap();
+        let v = serde_json::to_value(&v31).unwrap();
+        let blob = &v["components"]["schemas"]["Blob"];
+        assert_eq!(blob["contentEncoding"], "base64");
+        assert!(blob.get("format").is_none());
+
+        let nullable_blob = &v["components"]["schemas"]["NullableBlob"];
+        assert_eq!(nullable_blob["type"], serde_json::json!(["string", "null"]));
+        assert_eq!(nullable_blob["contentEncoding"], "base64");
+        assert!(nullable_blob.get("format").is_none());
+
+        let already = &v["components"]["schemas"]["AlreadyEncoded"];
+        assert_eq!(already["contentEncoding"], "base64url");
+        assert_eq!(already["format"], "byte");
     }
 }

@@ -19,6 +19,14 @@ use thiserror::Error;
 use crate::loader::{Loader, LoaderError};
 use crate::validation::{Context, Options, PushError, ValidateWithContext};
 
+/// Returns `true` when `reference` is an internal JSON Pointer (`"#"` for the
+/// document root, or `"#/..."`). Plain-name JSON Schema `$anchor` fragments
+/// like `"#Pet"` intentionally return `false` so callers such as code
+/// generators can treat them separately under `IgnoreExternalReferences`.
+pub(crate) fn is_internal_pointer(reference: &str) -> bool {
+    reference == "#" || reference.starts_with("#/")
+}
+
 /// ResolveReference is a trait for resolving references.
 pub trait ResolveReference<D> {
     fn resolve_reference(&self, reference: &str) -> Option<&D>;
@@ -403,7 +411,7 @@ impl<D, R: ReferenceObject> RefOr<D, R> {
                 if !ctx.visit(reference.to_owned()) {
                     return;
                 }
-                if reference.starts_with("#/") {
+                if is_internal_pointer(reference) {
                     match ctx.spec.resolve_reference(reference) {
                         Some(d) => {
                             let target = ctx.spec.resolved_reference(reference);
@@ -482,7 +490,7 @@ impl<D, R: ReferenceObject> RefOr<D, R> {
             RefOr::Item(d) => Ok(d),
             RefOr::Ref(r) => {
                 let reference = r.reference();
-                if reference.starts_with("#/") {
+                if is_internal_pointer(reference) {
                     match spec.resolve_reference(reference) {
                         Some(d) => Ok(d),
                         None => Err(ResolveError::NotFound(reference.to_owned())),
@@ -510,7 +518,7 @@ impl<D, R: ReferenceObject> RefOr<D, R> {
             RefOr::Item(_) => None,
             RefOr::Ref(r) => {
                 let reference = r.reference();
-                if reference.starts_with("#/") {
+                if is_internal_pointer(reference) {
                     Some(spec.resolved_reference(reference))
                 } else {
                     Some(reference)
@@ -540,7 +548,7 @@ impl<D, R: ReferenceObject> RefOr<D, R> {
             RefOr::Item(d) => Ok(Cow::Borrowed(d)),
             RefOr::Ref(r) => {
                 let reference = r.reference();
-                if reference.starts_with("#/") {
+                if is_internal_pointer(reference) {
                     spec.resolve_reference(reference)
                         .map(Cow::Borrowed)
                         .ok_or_else(|| ResolveError::NotFound(reference.to_owned()))
@@ -699,6 +707,23 @@ impl crate::merge::MergeWithContext for Ref {
     }
 }
 
+/// Decode the single RFC 6901 JSON Pointer reference token following
+/// `prefix` in an internal URI-fragment `$ref`.
+///
+/// Applies URI fragment percent-decoding first (RFC 6901 §6) via
+/// [`crate::loader::decode_fragment`], rejects pointers with extra
+/// segments (any `/` after percent-decoding), and unescapes JSON Pointer
+/// sequences (`~1` → `/`, then `~0` → `~`).
+pub(crate) fn decode_pointer_key(reference: &str, prefix: &str) -> Option<String> {
+    let rest = reference.strip_prefix(prefix)?;
+    let decoded = crate::loader::decode_fragment(&format!("/{rest}")).ok()?;
+    let token = &decoded[1..];
+    if token.contains('/') {
+        return None;
+    }
+    Some(token.replace("~1", "/").replace("~0", "~"))
+}
+
 /// Resolve a `$ref` against a `Components`-style map, following alias
 /// chains iteratively with cycle detection.
 ///
@@ -756,7 +781,7 @@ where
     };
     match walk_map(reference, prefix, map) {
         MapWalk::Item(_, at) | MapWalk::Stopped(at) => at,
-        MapWalk::LeftMap(_, next) if next.starts_with("#/") => spec.resolved_reference(next),
+        MapWalk::LeftMap(_, next) if is_internal_pointer(next) => spec.resolved_reference(next),
         MapWalk::LeftMap(_, next) => next,
     }
 }
@@ -785,7 +810,7 @@ where
     let mut current = reference;
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     loop {
-        let Some(entry) = current.strip_prefix(prefix).and_then(|key| map.get(key)) else {
+        let Some(entry) = decode_pointer_key(current, prefix).and_then(|key| map.get(&key)) else {
             return MapWalk::Stopped(current);
         };
         match entry {
@@ -1622,5 +1647,149 @@ mod tests {
             ctx.errors
         );
         assert!(ctx.errors[0].contains("must not be empty"));
+    }
+
+    #[test]
+    fn root_hash_ref_is_handled_as_internal_in_validate_and_get_item() {
+        // When the spec does not resolve `#`, both `validate_with_context`
+        // and `get_item` treat it as an internal ref (`not found`), not an
+        // unsupported external reference.
+        let missing_spec = FooSpec { foo: None };
+        let r = RefOr::<Foo>::new_ref("#");
+
+        let mut ctx = Context::new(&missing_spec, Options::new());
+        r.validate_with_context(&mut ctx, "#.x".into());
+        assert_eq!(ctx.errors.len(), 1, "expected 1 error: {:?}", ctx.errors);
+        assert!(
+            ctx.errors.mentions_all(&["`#`", "not found"]),
+            "root `#` must report not found, not external unsupported: {:?}",
+            ctx.errors,
+        );
+
+        let err = r.get_item(&missing_spec).unwrap_err();
+        assert!(
+            matches!(err, ResolveError::NotFound(ref s) if s == "#"),
+            "expected NotFound(\"#\"), got {err:?}",
+        );
+
+        let mut loader = Loader::new();
+        let err = r
+            .get_item_with_loader(&missing_spec, &mut loader)
+            .unwrap_err();
+        assert!(
+            matches!(err, ResolveError::NotFound(ref s) if s == "#"),
+            "expected NotFound(\"#\") with loader, got {err:?}",
+        );
+
+        // When the spec resolves `#`, both paths succeed.
+        struct RootSpec(Foo);
+        impl ResolveReference<Foo> for RootSpec {
+            fn resolve_reference(&self, reference: &str) -> Option<&Foo> {
+                (reference == "#").then_some(&self.0)
+            }
+        }
+        impl ValidateWithContext<RootSpec> for Foo {
+            fn validate_with_context(&self, ctx: &mut Context<RootSpec>, path: String) {
+                if self.foo.is_empty() {
+                    ctx.error(path, "foo must not be empty");
+                }
+            }
+        }
+
+        let ok_spec = RootSpec(Foo { foo: "root".into() });
+        let item = r.get_item(&ok_spec).expect("root `#` must resolve");
+        assert_eq!(item.foo, "root");
+        assert_eq!(r.resolved_ref(&ok_spec), Some("#"));
+
+        let mut ctx = Context::new(&ok_spec, Options::new());
+        r.validate_with_context(&mut ctx, "#.x".into());
+        assert!(ctx.errors.is_empty(), "unexpected errors: {:?}", ctx.errors);
+
+        // Plain-name JSON Schema `$anchor` refs like `#Pet` are NOT JSON
+        // Pointer internal refs (silenced by `IgnoreExternalReferences`).
+        let anchor = RefOr::<Foo>::new_ref("#Pet");
+        assert!(matches!(
+            anchor.get_item(&missing_spec),
+            Err(ResolveError::ExternalUnsupported(ref s)) if s == "#Pet"
+        ));
+        let mut ctx = Context::new(&missing_spec, Options::IgnoreExternalReferences.only());
+        anchor.validate_with_context(&mut ctx, "#.anchor".into());
+        assert!(
+            ctx.errors.is_empty(),
+            "anchor ref must be skipped under IgnoreExternalReferences: {:?}",
+            ctx.errors,
+        );
+    }
+
+    #[test]
+    fn decode_pointer_key_handles_percent_encoding_and_rfc6901_escapes() {
+        assert_eq!(
+            decode_pointer_key(
+                "#/components/parameters/my%20param",
+                "#/components/parameters/"
+            ),
+            Some("my param".to_owned()),
+        );
+        assert_eq!(
+            decode_pointer_key("#/components/responses/a~1b~0c", "#/components/responses/"),
+            Some("a/b~c".to_owned()),
+        );
+        // `~01` must unescape to `~1`, not `/`.
+        assert_eq!(
+            decode_pointer_key("#/components/responses/a~01b", "#/components/responses/"),
+            Some("a~1b".to_owned()),
+        );
+        // Percent-encoded tilde + `1` (`%7E1` -> `~1` -> `/`).
+        assert_eq!(
+            decode_pointer_key("#/components/responses/a%7E1b", "#/components/responses/"),
+            Some("a/b".to_owned()),
+        );
+        // Multi-segment pointers and invalid percent sequences return None.
+        assert_eq!(
+            decode_pointer_key("#/components/responses/a/b", "#/components/responses/"),
+            None,
+        );
+        assert_eq!(
+            decode_pointer_key("#/components/responses/a%2Fb", "#/components/responses/"),
+            None,
+        );
+        assert_eq!(
+            decode_pointer_key("#/components/responses/bad%ZZ", "#/components/responses/"),
+            None,
+        );
+        assert_eq!(
+            decode_pointer_key("#/other/foo", "#/components/responses/"),
+            None,
+        );
+    }
+
+    #[test]
+    fn resolve_in_map_decodes_percent_and_tilde_escaped_keys() {
+        let spec = things(&[
+            ("my item", foo("spaced")),
+            ("a/b~c", foo("escaped")),
+            ("alias", RefOr::new_ref("#/things/a~1b~0c")),
+        ]);
+        assert_eq!(
+            RefOr::<Foo>::new_ref("#/things/my%20item")
+                .get_item(&spec)
+                .unwrap()
+                .foo,
+            "spaced",
+        );
+        assert_eq!(
+            RefOr::<Foo>::new_ref("#/things/a~1b~0c")
+                .get_item(&spec)
+                .unwrap()
+                .foo,
+            "escaped",
+        );
+        assert_eq!(
+            RefOr::<Foo>::new_ref("#/things/alias")
+                .get_item(&spec)
+                .unwrap()
+                .foo,
+            "escaped",
+        );
     }
 }

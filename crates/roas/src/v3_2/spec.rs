@@ -3,7 +3,9 @@
 //! <https://spec.openapis.org/oas/v3.2.0>
 
 use crate::common::helpers::{validate_not_visited, validate_unknown_fields};
-use crate::common::reference::{RefOr, ResolveReference, resolve_in_map, resolved_in_map};
+use crate::common::reference::{
+    RefOr, ResolveReference, decode_pointer_key, resolve_in_map, resolved_in_map,
+};
 use crate::common::schema_pointer::{Hop, follow_schema};
 use crate::loader::Loader;
 use crate::v3_2::callback::Callback;
@@ -837,12 +839,12 @@ impl ResolveReference<Callback> for Spec {
 impl ResolveReference<PathItem> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&PathItem> {
         // `path_items` holds bare `PathItem` (not `RefOr<PathItem>`), so we
-        // can't use `resolve_in_map` here; do a direct prefix-stripped lookup.
-        let key = reference.strip_prefix("#/components/pathItems/")?;
+        // can't use `resolve_in_map` here; decode the RFC 6901 pointer key.
+        let key = decode_pointer_key(reference, "#/components/pathItems/")?;
         self.components
             .as_ref()
             .and_then(|c| c.path_items.as_ref())
-            .and_then(|m| m.get(key))
+            .and_then(|m| m.get(&key))
     }
 }
 
@@ -886,8 +888,14 @@ impl ResolveReference<SecurityScheme> for Spec {
 
 impl ResolveReference<Tag> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&Tag> {
-        let key = reference.strip_prefix("#/tags/")?;
-        self.tags.as_ref()?.iter().find(|x| x.name == key)
+        let tags = self.tags.as_ref()?;
+        if let Some(key) = decode_pointer_key(reference, "#/tags/")
+            && let Some(tag) = tags.iter().find(|x| x.name == key)
+        {
+            return Some(tag);
+        }
+        let raw = reference.strip_prefix("#/tags/")?;
+        tags.iter().find(|x| x.name == raw)
     }
 }
 
@@ -968,8 +976,12 @@ impl Spec {
     fn validate_inner<'a>(
         &'a self,
         options: EnumSet<Options>,
-        loader: Option<&'a mut Loader>,
+        mut loader: Option<&'a mut Loader>,
     ) -> Result<(), Error> {
+        let prev_base = match (loader.as_deref_mut(), self.self_uri.as_deref()) {
+            (Some(l), Some(raw)) => l.swap_base_uri(raw),
+            _ => None,
+        };
         let mut ctx = match loader {
             Some(l) => Context::new(self, options).with_loader(l),
             None => Context::new(self, options),
@@ -1159,6 +1171,10 @@ impl Spec {
                 let path = format!("#/tags/{}", tag.name);
                 validate_not_visited(tag, &mut ctx, Options::IgnoreUnusedTags, path);
             }
+        }
+
+        if let Some(l) = ctx.loader.as_deref_mut() {
+            l.restore_base_uri(prev_base);
         }
 
         ctx.into()
@@ -3122,6 +3138,103 @@ mod tests {
         };
         let res = spec.validate(Options::new(), None);
         let _ = res;
+    }
+
+    #[test]
+    fn percent_encoded_and_escaped_component_refs_resolve() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.2.0",
+            "info": { "title": "T", "version": "1" },
+            "tags": [{ "name": "pets/dogs 1" }],
+            "components": {
+                "parameters": {
+                    "my param/1~x": {
+                        "name": "q",
+                        "in": "query",
+                        "schema": { "type": "string" }
+                    }
+                },
+                "responses": {
+                    "resp 200~ok": { "description": "ok" }
+                },
+                "pathItems": {
+                    "items/a~b 1": {
+                        "summary": "escaped path item"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(
+            <Spec as ResolveReference<Parameter>>::resolve_reference(
+                &spec,
+                "#/components/parameters/my%20param~11~0x"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Response>>::resolve_reference(
+                &spec,
+                "#/components/responses/resp%20200~0ok"
+            )
+            .is_some()
+        );
+        assert_eq!(
+            <Spec as ResolveReference<PathItem>>::resolve_reference(
+                &spec,
+                "#/components/pathItems/items~1a~0b%201"
+            )
+            .and_then(|pi| pi.summary.as_deref()),
+            Some("escaped path item")
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets~1dogs%201")
+                .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets/dogs 1")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn self_uri_acts_as_base_uri_for_relative_refs_during_validation() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://api.example.test/v1/schemas/pet.json",
+                serde_json::json!({
+                    "Pet": { "type": "object", "properties": { "name": { "type": "string" } } }
+                }),
+            )
+            .unwrap();
+
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.2.0",
+            "$self": "https://api.example.test/v1/openapi.json",
+            "info": { "title": "T", "version": "1.0" },
+            "components": {
+                "schemas": {
+                    "Wrapper": {
+                        "type": "object",
+                        "properties": {
+                            "pet": { "$ref": "schemas/pet.json#/Pet" }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        spec.validate(IGNORE_UNUSED, Some(&mut loader))
+            .expect("relative $ref must resolve against $self");
+
+        // After validation returns, the loader's previous base URI is restored.
+        assert!(
+            loader.resolve_reference("schemas/pet.json#/Pet").is_err(),
+            "loader base URI must be restored after validation"
+        );
     }
 }
 

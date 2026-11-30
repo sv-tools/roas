@@ -11,11 +11,12 @@
 //! * allowEmptyValue: only meaningful on `query` / `formData` parameters
 
 use lazy_regex::regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::common::helpers::validate_unique_by;
-use crate::common::reference::RefOr;
-use crate::common::reference::ResolveReference;
+use crate::common::reference::{RefOr, ResolveReference, is_internal_pointer};
+use crate::loader::Loader;
 use crate::v2::operation::Operation;
 use crate::v2::parameter::{InFormData, InHeader, InPath, InQuery, Parameter};
 use crate::v2::path_item::PathItem;
@@ -24,12 +25,37 @@ use crate::v2::spec::Spec;
 use crate::validation::Options;
 use crate::validation::{Context, PushError};
 
-/// Resolve a `RefOr<Parameter>` against the spec's `#/parameters/...` pool.
-fn resolve_parameter<'a>(spec: &'a Spec, p: &'a RefOr<Parameter>) -> Option<&'a Parameter> {
+enum ResolvedParam<'a> {
+    Item(Cow<'a, Parameter>),
+    UnresolvedInternal,
+    UnresolvedExternal,
+}
+
+/// Resolve a `RefOr<Parameter>` against the spec's `#/parameters/...` pool
+/// or, when `!ignore_external`, through the attached `Loader`.
+fn resolve_parameter<'a>(
+    spec: &'a Spec,
+    loader: Option<&mut Loader>,
+    ignore_external: bool,
+    p: &'a RefOr<Parameter>,
+) -> ResolvedParam<'a> {
     match p {
-        RefOr::Item(p) => Some(p),
+        RefOr::Item(p) => ResolvedParam::Item(Cow::Borrowed(p)),
         RefOr::Ref(r) => {
-            <Spec as ResolveReference<Parameter>>::resolve_reference(spec, &r.reference)
+            if is_internal_pointer(&r.reference) {
+                match <Spec as ResolveReference<Parameter>>::resolve_reference(spec, &r.reference) {
+                    Some(p) => ResolvedParam::Item(Cow::Borrowed(p)),
+                    None => ResolvedParam::UnresolvedInternal,
+                }
+            } else if ignore_external {
+                ResolvedParam::UnresolvedExternal
+            } else if let Some(loader) = loader
+                && let Ok(param) = loader.resolve_reference_as::<Parameter>(&r.reference)
+            {
+                ResolvedParam::Item(Cow::Owned(param))
+            } else {
+                ResolvedParam::UnresolvedExternal
+            }
         }
     }
 }
@@ -114,32 +140,62 @@ pub fn validate_operation_parameters(
     op_params: Option<&[RefOr<Parameter>]>,
 ) {
     let template_vars = path_template_variables(template);
+    let ignore_external = ctx.is_option(Options::IgnoreExternalReferences);
+    let mut has_unresolved_external = false;
 
     // Within-level duplicate detection: report once per (name, in) per layer.
-    let mut emit_within_level_dups = |params: &[RefOr<Parameter>], origin: &str| {
+    fn dup_pass(
+        ctx: &mut Context<Spec>,
+        op_path: &str,
+        params: &[RefOr<Parameter>],
+        origin: &str,
+        ignore_external: bool,
+        has_unresolved_external: &mut bool,
+    ) {
         let mut seen: HashMap<(String, &'static str), usize> = HashMap::new();
         for (i, raw) in params.iter().enumerate() {
-            let Some(p) = resolve_parameter(ctx.spec, raw) else {
-                continue;
-            };
-            let (name, loc) = parameter_identity(p);
-            let key = (name.to_owned(), loc);
-            *seen.entry(key.clone()).or_insert(0) += 1;
-            if seen[&key] == 2 {
-                ctx.error(
-                    op_path.to_owned(),
-                    format_args!(
-                        ".parameters: duplicate parameter `{name}` in `{loc}` ({origin}[{i}])"
-                    ),
-                );
+            let r = resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw);
+            match r {
+                ResolvedParam::Item(p) => {
+                    let (name, loc) = parameter_identity(&p);
+                    let name = name.to_owned();
+                    let key = (name.clone(), loc);
+                    *seen.entry(key.clone()).or_insert(0) += 1;
+                    if seen[&key] == 2 {
+                        ctx.error(
+                            op_path.to_owned(),
+                            format_args!(
+                                ".parameters: duplicate parameter `{name}` in `{loc}` ({origin}[{i}])"
+                            ),
+                        );
+                    }
+                }
+                ResolvedParam::UnresolvedExternal if ignore_external => {
+                    *has_unresolved_external = true;
+                }
+                _ => {}
             }
         }
-    };
+    }
     if let Some(p) = path_item_params {
-        emit_within_level_dups(p, "path-item");
+        dup_pass(
+            ctx,
+            op_path,
+            p,
+            "path-item",
+            ignore_external,
+            &mut has_unresolved_external,
+        );
     }
     if let Some(p) = op_params {
-        emit_within_level_dups(p, "operation");
+        dup_pass(
+            ctx,
+            op_path,
+            p,
+            "operation",
+            ignore_external,
+            &mut has_unresolved_external,
+        );
     }
 
     // Merge: keyed by (name, in). Operation-level overrides path-item-level
@@ -163,19 +219,13 @@ pub fn validate_operation_parameters(
         }
     }
     let mut merged: HashMap<(String, &'static str), Kind> = HashMap::new();
-    if let Some(params) = path_item_params {
+    for params in [path_item_params, op_params].into_iter().flatten() {
         for raw in params {
-            if let Some(p) = resolve_parameter(ctx.spec, raw) {
-                let (name, loc) = parameter_identity(p);
-                merged.insert((name.to_owned(), loc), kind_of(p));
-            }
-        }
-    }
-    if let Some(params) = op_params {
-        for raw in params {
-            if let Some(p) = resolve_parameter(ctx.spec, raw) {
-                let (name, loc) = parameter_identity(p);
-                merged.insert((name.to_owned(), loc), kind_of(p));
+            if let ResolvedParam::Item(p) =
+                resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw)
+            {
+                let (name, loc) = parameter_identity(&p);
+                merged.insert((name.to_owned(), loc), kind_of(&p));
             }
         }
     }
@@ -208,14 +258,16 @@ pub fn validate_operation_parameters(
     }
 
     // Each `{name}` in the template must have a matching `in: path` parameter.
-    for var in &template_vars {
-        if !declared_path_params.contains(var) {
-            ctx.error(
-                op_path.to_owned(),
-                format_args!(
-                    ".parameters: path template variable `{{{var}}}` has no matching `in: path` parameter"
-                ),
-            );
+    if !has_unresolved_external {
+        for var in &template_vars {
+            if !declared_path_params.contains(var) {
+                ctx.error(
+                    op_path.to_owned(),
+                    format_args!(
+                        ".parameters: path template variable `{{{var}}}` has no matching `in: path` parameter"
+                    ),
+                );
+            }
         }
     }
     // And each path parameter must appear in the template.
@@ -1319,5 +1371,58 @@ mod tests {
         let mut ctx = Context::new(&spec, Options::new());
         validate_path_template_uniqueness(&mut ctx, &paths);
         assert!(ctx.errors.is_empty(), "got: {:?}", ctx.errors);
+    }
+
+    #[test]
+    fn operation_parameters_resolve_external_refs_via_loader() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/params.json",
+                serde_json::json!({
+                    "IdParam": {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "type": "string"
+                    }
+                }),
+            )
+            .unwrap();
+
+        let spec = Spec::default();
+        let params = vec![RefOr::new_ref("https://example.test/params.json#/IdParam")];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&params),
+        );
+        assert!(
+            ctx.errors.is_empty(),
+            "external path param resolved via loader must satisfy {{id}}: {:?}",
+            ctx.errors,
+        );
+
+        // Duplicate external parameter refs are detected.
+        let dup_params = vec![
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+        ];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&dup_params),
+        );
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("duplicate parameter")),
+            "duplicate external param must error: {:?}",
+            ctx.errors,
+        );
     }
 }

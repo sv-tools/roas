@@ -33,7 +33,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::common::reference::{Ref, RefOr, ReferenceObject};
-use crate::loader::{Loader, LoaderError, canonical_reference};
+use crate::loader::{Loader, LoaderError};
 
 /// Error returned by `Spec::collapse` for any OAS version.
 ///
@@ -698,10 +698,10 @@ where
                 return Ok(());
             }
             let reference = r.reference().to_owned();
-            if c.loader_mut().is_none() {
+            let Some(canonical_ref) = c.loader_mut().map(|l| l.canonical_reference(&reference))
+            else {
                 return Ok(());
-            }
-            let canonical_ref = canonical_reference(&reference);
+            };
             if let Some(name) = T::bag(c).lookup_external_ref(&canonical_ref) {
                 r.set_reference(format!("{}{name}", T::PREFIX));
                 return Ok(());

@@ -185,8 +185,9 @@ impl Display for MergeConflict {
 }
 
 /// The successful return value of [`Merge::merge`]. Carries every
-/// collision that the merge resolved, including same-value collisions
-/// the caller might want to verify.
+/// differing-value collision that the merge resolved (same-value
+/// collisions where base and incoming compare equal are no-ops and are
+/// not recorded).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MergeReport {
     pub conflicts: Vec<MergeConflict>,
@@ -222,7 +223,7 @@ pub struct MergeError {
 }
 
 /// Public entry point for merging. Implemented for each per-version
-/// `Spec` type; v3.2 ships first, v2 / v3.0 / v3.1 follow.
+/// `Spec` type (`v2`, `v3_0`, `v3_1`, `v3_2`).
 pub trait Merge: Sized {
     /// Merge `other` into `self` in place, following the rules
     /// determined by `options`.

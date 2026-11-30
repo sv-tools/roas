@@ -49,7 +49,9 @@ use crate::v3_2::parameter::Parameter;
 use crate::v3_2::path_item::{PathItem, Paths};
 use crate::v3_2::request_body::RequestBody;
 use crate::v3_2::response::{Response, Responses};
-use crate::v3_2::schema::{ArraySchema, ObjectSchema, Schema, SchemaRef, SingleSchema};
+use crate::v3_2::schema::{
+    ArraySchema, MultiSchema, ObjectSchema, Schema, SchemaRef, SingleSchema,
+};
 use crate::v3_2::spec::Spec;
 
 pub use crate::common::collapse::CollapseError;
@@ -299,7 +301,8 @@ fn recurse_schema(
     c: &mut Collapser<'_>,
 ) -> Result<(), CollapseError> {
     match schema {
-        Schema::Bool(_) | Schema::Empty(_) | Schema::Multi(_) => Ok(()),
+        Schema::Bool(_) | Schema::Empty(_) => Ok(()),
+        Schema::Multi(m) => recurse_multi_schema(m, ctx, c),
         Schema::AllOf(s) => {
             for (i, child) in s.all_of.iter_mut().enumerate() {
                 lift_ref_or::<Schema, _, _>(child, ctx.push(&format!("allOf[{i}]")), c)?;
@@ -321,6 +324,32 @@ fn recurse_schema(
         Schema::Not(s) => lift_ref_or::<Schema, _, _>(&mut s.not, ctx.push("not"), c),
         Schema::Single(s) => recurse_single_schema(s.as_mut(), ctx, c),
     }
+}
+
+fn recurse_multi_schema(
+    m: &mut MultiSchema,
+    ctx: &NameContext,
+    c: &mut Collapser<'_>,
+) -> Result<(), CollapseError> {
+    let Some(extensions) = m.extensions.as_mut() else {
+        return Ok(());
+    };
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    let mut raw = serde_json::Value::Object(
+        extensions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    walk_raw_schema_slots(&mut raw, ctx, &mut |slot, ctx| {
+        lift_raw_schema_slot::<Schema, SchemaRef, _>(slot, ctx, c)
+    })?;
+    if let serde_json::Value::Object(map) = raw {
+        *extensions = map.into_iter().collect();
+    }
+    Ok(())
 }
 
 fn recurse_single_schema(
@@ -669,17 +698,27 @@ pub(crate) fn collapse_spec(
     spec: &mut Spec,
     mut loader: Option<&mut Loader>,
 ) -> Result<(), CollapseError> {
-    // Whether a constrained scalar or a thin array wrapper is worth
-    // a name depends on how many slots hold it, which no single
-    // top-down pass can know in time. So run the walk twice: once
-    // over a throwaway clone to count the slots (the census pass,
-    // which lifts nothing on the strength of a count), then once for
-    // real. The loader caches what the census fetched, so external
-    // refs are resolved once and counted like any other slot.
-    let mut repeats = SchemaRepeats::census();
-    collapse_pass(&mut spec.clone(), loader.as_deref_mut(), &mut repeats)?;
-    let mut repeats = repeats.finish();
-    collapse_pass(spec, loader, &mut repeats)
+    let prev_base = match (loader.as_deref_mut(), spec.self_uri.as_deref()) {
+        (Some(l), Some(raw)) => l.swap_base_uri(raw),
+        _ => None,
+    };
+    let result = (|| {
+        // Whether a constrained scalar or a thin array wrapper is worth
+        // a name depends on how many slots hold it, which no single
+        // top-down pass can know in time. So run the walk twice: once
+        // over a throwaway clone to count the slots (the census pass,
+        // which lifts nothing on the strength of a count), then once for
+        // real. The loader caches what the census fetched, so external
+        // refs are resolved once and counted like any other slot.
+        let mut repeats = SchemaRepeats::census();
+        collapse_pass(&mut spec.clone(), loader.as_deref_mut(), &mut repeats)?;
+        let mut repeats = repeats.finish();
+        collapse_pass(spec, loader.as_deref_mut(), &mut repeats)
+    })();
+    if let Some(l) = loader {
+        l.restore_base_uri(prev_base);
+    }
+    result
 }
 
 fn collapse_pass(
@@ -4439,5 +4478,106 @@ mod tests {
             schema_at(&spec, "My_Node_v1")["properties"]["next"]["$ref"],
             "#/components/schemas/My_Node_v1"
         );
+    }
+
+    #[test]
+    fn self_uri_acts_as_base_uri_for_relative_refs_during_collapse() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://api.example.test/v1/schemas/pet.json",
+                serde_json::json!({
+                    "Pet": {
+                        "type": "object",
+                        "title": "Pet",
+                        "properties": { "name": { "type": "string" } }
+                    }
+                }),
+            )
+            .unwrap();
+        let mut spec = parse(serde_json::json!({
+            "openapi": "3.2.0",
+            "$self": "https://api.example.test/v1/openapi.json",
+            "info": { "title": "x", "version": "1" },
+            "paths": {
+                "/pets": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "schemas/pet.json#/Pet" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        spec.collapse(Some(&mut loader)).expect("collapse ok");
+        assert_eq!(lifted_schema_names(&spec), vec!["Pet"]);
+        // Base URI is restored after collapse.
+        assert!(loader.resolve_reference("schemas/pet.json#/Pet").is_err());
+    }
+
+    #[test]
+    fn multi_schema_subschemas_inline_and_external_are_lifted() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/ext.json",
+                serde_json::json!({
+                    "Tag": {
+                        "type": "object",
+                        "title": "Tag",
+                        "properties": { "label": { "type": "string" } }
+                    }
+                }),
+            )
+            .unwrap();
+        let mut spec = parse(serde_json::json!({
+            "openapi": "3.2.0",
+            "info": { "title": "x", "version": "1" },
+            "components": {
+                "schemas": {
+                    "NullableContainer": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "owner": {
+                                "type": "object",
+                                "title": "Owner",
+                                "properties": { "name": { "type": "string" } }
+                            },
+                            "tag": { "$ref": "https://example.test/ext.json#/Tag" }
+                        }
+                    },
+                    "NullableList": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "title": "ListItem",
+                            "properties": { "id": { "type": "integer" } }
+                        }
+                    }
+                }
+            }
+        }));
+        spec.collapse(Some(&mut loader)).expect("collapse ok");
+        let container = schema_at(&spec, "NullableContainer");
+        assert_eq!(
+            container["properties"]["owner"]["$ref"],
+            "#/components/schemas/Owner"
+        );
+        assert_eq!(
+            container["properties"]["tag"]["$ref"],
+            "#/components/schemas/Tag"
+        );
+        let list = schema_at(&spec, "NullableList");
+        assert_eq!(list["items"]["$ref"], "#/components/schemas/ListItem");
+        assert!(schema_at(&spec, "Owner").is_object());
+        assert!(schema_at(&spec, "Tag").is_object());
+        assert!(schema_at(&spec, "ListItem").is_object());
     }
 }
