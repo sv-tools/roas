@@ -227,12 +227,7 @@ fn overlay_description(
         .context("not UTF-8")
         .and_then(|text| crate::versioned::parse_value(text, yaml))
         .with_context(|| format!("{}: cannot be read", source.display()))?;
-    // A pipe (`<(curl …)`) is read as stdin: no path to match `extends`.
-    let target_source = match source {
-        InputSource::File(path) if !is_regular_file(path) => &InputSource::Stdin,
-        source => source,
-    };
-    let target = crate::overlay::TargetDocument::new(target_source, &value);
+    let target = crate::overlay::TargetDocument::new(source, &value);
     let not_json = crate::overlay::apply_overlays(&mut value, &target, overlays, options, strict)?;
     // Exact only as JSON throughout: a YAML overlay's numbers went through
     // `f64`, and a YAML description is no more exact for being overlaid.
@@ -325,7 +320,7 @@ fn same_entry(entry: &std::fs::Metadata, other: &Path) -> bool {
 /// Whether `path` names a lasting file, as opposed to a pipe, a device or
 /// a file descriptor (`<(...)`, `/dev/stdin`, `/proc/self/fd/0`), which is
 /// read like stdin: label `api`, no recorded source.
-fn is_regular_file(path: &Path) -> bool {
+pub(crate) fn is_regular_file(path: &Path) -> bool {
     !is_pipe(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 

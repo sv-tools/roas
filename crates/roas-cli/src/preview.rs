@@ -181,7 +181,7 @@ const REDOC_HTML: &str = r#"<!DOCTYPE html>
   </head>
   <body>
     <redoc spec-url='/spec'></redoc>
-    <script src="https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js"></script>
+    <script src="https://cdn.redoc.ly/redoc/v2.5.1/bundles/redoc.standalone.js" integrity="sha384-up2uPEo+8XzxuLXKGY4DOk79DbbRclvlcx22QZ60aPWQf8LW69XJ8BWzLFewC05H" crossorigin="anonymous"></script>
   </body>
 </html>
 "#;
@@ -196,12 +196,12 @@ const SWAGGER_UI_HTML: &str = r#"<!DOCTYPE html>
     <title>roas — OpenAPI viewer</title>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@latest/swagger-ui.css" />
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" crossorigin="anonymous" />
     <style>body { margin: 0; padding: 0; }</style>
   </head>
   <body>
     <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@latest/swagger-ui-bundle.js"></script>
+    <script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" crossorigin="anonymous"></script>
     <script>
       window.onload = () => {
         window.ui = SwaggerUIBundle({ url: '/spec', dom_id: '#swagger-ui' });
@@ -600,6 +600,18 @@ mod tests {
             REDOC_HTML.contains("cdn.redoc.ly"),
             "REDOC_HTML must load Redoc from its CDN",
         );
+        assert!(
+            !REDOC_HTML.contains("latest"),
+            "REDOC_HTML must pin a specific Redoc version rather than `latest`",
+        );
+        assert!(
+            REDOC_HTML.contains("integrity=\"sha384-"),
+            "REDOC_HTML must include a SHA-384 SRI hash",
+        );
+        assert!(
+            REDOC_HTML.contains("crossorigin=\"anonymous\""),
+            "REDOC_HTML must set crossorigin=\"anonymous\" for SRI",
+        );
     }
 
     #[test]
@@ -615,6 +627,20 @@ mod tests {
         assert!(
             SWAGGER_UI_HTML.contains("swagger-ui.css"),
             "SWAGGER_UI_HTML must include the swagger-ui stylesheet",
+        );
+        assert!(
+            !SWAGGER_UI_HTML.contains("latest"),
+            "SWAGGER_UI_HTML must pin a specific swagger-ui-dist version rather than `latest`",
+        );
+        assert_eq!(
+            SWAGGER_UI_HTML.matches("integrity=\"sha384-").count(),
+            2,
+            "SWAGGER_UI_HTML must include SHA-384 SRI hashes for both CSS and JS",
+        );
+        assert_eq!(
+            SWAGGER_UI_HTML.matches("crossorigin=\"anonymous\"").count(),
+            2,
+            "SWAGGER_UI_HTML must set crossorigin=\"anonymous\" for both CDN assets",
         );
     }
 

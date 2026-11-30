@@ -1,9 +1,11 @@
-//! `roas arazzo` subcommand group — validate and convert OpenAPI
-//! Arazzo workflow descriptions (powered by the `roas-arazzo` crate).
+//! `roas arazzo` subcommand group — validate, check, convert, run, and list
+//! OpenAPI Arazzo workflow descriptions (powered by the `roas-arazzo` and
+//! `roas-arazzo-executor` crates).
 //!
 //! Arazzo *describes* sequences of API calls; unlike Overlay there is no
-//! transform/apply step, so this group is just `validate` and `convert`
-//! (upconvert v1.0 → v1.1). The version is detected from the top-level
+//! transform/apply step. This group offers `validate`, `check` (editor-style
+//! located diagnostics on even damaged text), `convert` (upconvert v1.0 →
+//! v1.1), `run`, and `list`. The version is detected from the top-level
 //! `arazzo` field, mirroring [`crate::overlay`]'s `DetectedOverlay`.
 
 use anyhow::{Context, Result, anyhow, bail};
