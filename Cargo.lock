@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "roas"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "clap",
  "enumset",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "roas-arazzo"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "clap",
  "enumset",
@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "roas-arazzo-executor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "enumset",
  "jsonschema",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "roas-asyncapi"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "clap",
  "enumset",
@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "roas-cli"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "roas-codegen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "enumset",
  "include_dir",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "roas-file-fetcher"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "roas",
  "serde",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "roas-http-fetcher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "reqwest",
  "roas",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "roas-http-validator"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "actix-web",
  "axum",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "roas-overlay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "enumset",
