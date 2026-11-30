@@ -108,6 +108,10 @@ exceptions = [
     # JSON Schema's URI implementation uses MIT No Attribution. Keep the
     # reviewed exception limited to this dependency rather than the workspace.
     { allow = ["MIT-0"], crate = "borrow-or-share" },
+    # notify's path/content hasher. BSL-1.0 (Boost Software License 1.0) is a
+    # permissive, OSI-approved, FSF Free/Libre license; keep the exception
+    # scoped to this crate rather than workspace-wide.
+    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,
