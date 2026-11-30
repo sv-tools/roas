@@ -99,7 +99,7 @@ enum Command {
     /// or list the workflows one offers.
     #[command(subcommand)]
     Arazzo(ArazzoCommand),
-    /// Work with AsyncAPI documents: validate or convert.
+    /// Work with AsyncAPI documents: validate, convert, or generate.
     #[command(subcommand)]
     Asyncapi(AsyncApiCommand),
     /// Print a shell completion script to stdout.

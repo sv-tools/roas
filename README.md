@@ -23,7 +23,7 @@ binary you use from a shell or a CI job.
 | **Arazzo**          | 1.0, 1.1                           | parse · validate · upconvert 1.0 → 1.1                                                                                                                                                                       | [`roas-arazzo`](crates/roas-arazzo)                   |
 | **Arazzo, running** | 1.0, 1.1                           | perform every step's request, judge its criteria, follow its `retry` / `goto` / `end` actions and the workflows it calls, and report what happened                                                           | [`roas-arazzo-executor`](crates/roas-arazzo-executor) |
 | **OpenAPI, serving**| 2.0, 3.0.x, 3.1.x, 3.2.x           | judge a live HTTP request against the description — route it, rebuild every parameter from its `style`, and check it and the body against their schemas                                                      | [`roas-http-validator`](crates/roas-http-validator)   |
-| **OpenAPI, codegen**| 2.0, 3.0.x, 3.1.x, 3.2.x           | lower schemas to a language-neutral IR and generate Rust or Go types (with optional runtime validation and MiniJinja template overrides)                                                                     | [`roas-codegen`](crates/roas-codegen)                 |
+| **Codegen**         | OpenAPI 2.0–3.2 · AsyncAPI 2.6–3.1 | lower schemas to a language-neutral IR and generate Rust or Go types (with optional runtime validation and MiniJinja template overrides)                                                                     | [`roas-codegen`](crates/roas-codegen)                 |
 
 Where a specification and its published JSON Schema disagree, these crates
 follow the **prose**; the schemas do not track the specifications one for one.
@@ -44,7 +44,7 @@ docker run --rm -v "$PWD:/specs" -w /specs ghcr.io/sv-tools/roas:latest openapi 
 | `roas openapi validate\|convert\|generate\|preview`    | parse and validate an OpenAPI spec, upconvert it (merging, applying overlays and collapsing on the way), generate Rust or Go types, or render it in a browser |
 | `roas overlay validate\|convert\|apply`                | work with Overlay documents; `apply` edits a spec of any version                                                  |
 | `roas arazzo validate\|convert\|list\|check\|run`      | work with Arazzo descriptions — `list` says what workflows one offers, `check` emits editor diagnostics, `run` performs them |
-| `roas asyncapi validate\|convert`                      | work with AsyncAPI documents; `convert --to v3_0` reports what 2.6 → 3.x could not carry                          |
+| `roas asyncapi validate\|convert\|generate`            | work with AsyncAPI documents; `convert --to v3_0` reports what 2.6 → 3.x could not carry; `generate` emits Rust or Go types |
 | `roas completions <SHELL>` · `roas manpages --out DIR` | shell completions and troff manpages                                                                              |
 
 Every command that reads a document takes JSON or YAML, from a file or stdin,
@@ -126,13 +126,14 @@ framework: `http` — and with it axum, warp, tonic and hyper — plus actix-web
 poem, salvo and rocket. Routing failures are a different answer from validation
 failures, because a 404 is a different response from a 400.
 
-### [`roas-codegen`](crates/roas-codegen) — OpenAPI, codegen
+### [`roas-codegen`](crates/roas-codegen) — OpenAPI & AsyncAPI, codegen
 
-Generates Rust and Go types from OpenAPI 2.0–3.2 descriptions on top of `roas`.
-A description is version-detected, normalized to 3.2, validated, and lowered to
-a language-neutral IR before a MiniJinja backend renders files in memory (with
-optional generated validation, type substitutions, and user template overrides).
-Nothing generated depends on `roas`.
+Generates Rust and Go types from OpenAPI 2.0–3.2 and AsyncAPI 2.6–3.1
+descriptions on top of `roas` and `roas-asyncapi`. A description is
+version-detected, normalized (to OpenAPI 3.2 or AsyncAPI 3.1), validated, and
+lowered to a language-neutral IR before a MiniJinja backend renders files in
+memory (with optional generated validation, type substitutions, and user
+template overrides). Nothing generated depends on `roas`.
 
 ### [`roas-file-fetcher`](crates/roas-file-fetcher) · [`roas-http-fetcher`](crates/roas-http-fetcher) — loading
 

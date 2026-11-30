@@ -155,6 +155,193 @@ pub(crate) struct GenerateArgs {
     pub(crate) dump_scaffold: Option<PathBuf>,
 }
 
+/// Relaxable AsyncAPI validation checks accepted by `roas asyncapi generate --ignore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AsyncApiIgnoreOption {
+    /// Allow `info.title` to be empty.
+    EmptyInfoTitle,
+    /// Allow `info.version` to be empty.
+    EmptyInfoVersion,
+    /// Allow declared channel parameters unused in `address`.
+    UnusedChannelParameter,
+    /// Allow keys an object does not define, other than `x-` extensions.
+    UnknownFields,
+}
+
+impl From<AsyncApiIgnoreOption> for roas_asyncapi::validation::ValidationOptions {
+    fn from(opt: AsyncApiIgnoreOption) -> Self {
+        match opt {
+            AsyncApiIgnoreOption::EmptyInfoTitle => {
+                roas_asyncapi::validation::ValidationOptions::IgnoreEmptyInfoTitle
+            }
+            AsyncApiIgnoreOption::EmptyInfoVersion => {
+                roas_asyncapi::validation::ValidationOptions::IgnoreEmptyInfoVersion
+            }
+            AsyncApiIgnoreOption::UnusedChannelParameter => {
+                roas_asyncapi::validation::ValidationOptions::IgnoreUnusedChannelParameter
+            }
+            AsyncApiIgnoreOption::UnknownFields => {
+                roas_asyncapi::validation::ValidationOptions::IgnoreUnknownFields
+            }
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub(crate) struct AsyncApiGenerateArgs {
+    /// Path to the AsyncAPI description (JSON or YAML). Pass `-`, or omit and
+    /// pipe it, to read from stdin.
+    pub(crate) file: Option<PathBuf>,
+
+    /// Directory the generated files go into. Created if missing.
+    #[arg(long, short)]
+    pub(crate) out: PathBuf,
+
+    /// Configuration file (TOML). Relative paths inside it resolve against
+    /// the file's own directory. Flags below override its values.
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+
+    /// The language to generate. Required here or in the configuration.
+    #[arg(long, value_enum)]
+    pub(crate) target: Option<GenerateTarget>,
+
+    /// Names this generation target in the output directory's manifest, so
+    /// several targets can share one directory, and names the generated
+    /// file unless the configuration sets `rust.module` or `go.file`. Defaults to the
+    /// input file's name, or `api` for stdin or a pipe.
+    #[arg(long)]
+    pub(crate) label: Option<String>,
+
+    /// Override format detection. By default, file paths use the extension
+    /// (`.yaml`/`.yml` → YAML, otherwise JSON) and stdin defaults to JSON.
+    #[arg(long, value_enum)]
+    pub(crate) format: Option<InputFormat>,
+
+    /// Skip a specific validation check before generating (repeatable).
+    #[arg(long, value_enum)]
+    pub(crate) ignore: Vec<AsyncApiIgnoreOption>,
+
+    /// Generate validation: every type gets a `validate` that checks the
+    /// constraints its type cannot express. Overrides `validation` in the
+    /// configuration.
+    #[arg(long)]
+    pub(crate) validate: bool,
+
+    /// Apply code-bearing extensions from the description (`x-rust-attrs`).
+    /// Off by default: a description is often written by someone else.
+    #[arg(long)]
+    pub(crate) allow_codegen_extensions: bool,
+
+    /// Treat every warning as an error.
+    #[arg(long)]
+    pub(crate) strict: bool,
+
+    /// Write the files that could be generated even when some types could
+    /// not. By default an error leaves the output directory untouched.
+    #[arg(long)]
+    pub(crate) allow_partial: bool,
+
+    /// Overwrite existing files no generation target owns. Off by default,
+    /// since such a file is probably hand-written; one that already holds
+    /// exactly the generated content is adopted without it.
+    #[arg(long)]
+    pub(crate) force: bool,
+
+    /// Let this description take a label recorded for a different source:
+    /// after moving or renaming it, or moving the output directory, since
+    /// the source is recorded relative to it. Off by default, since such a
+    /// label probably belongs to another description.
+    #[arg(long)]
+    pub(crate) replace_source: bool,
+
+    /// Write nothing; fail if the output directory differs from what would
+    /// be generated.
+    #[arg(long)]
+    pub(crate) check: bool,
+
+    /// A directory of templates overriding the built-in ones by name; it
+    /// holds a `roas-templates.toml` declaring `template_api = 1`.
+    /// Overrides `template_dir` in the configuration.
+    #[arg(long)]
+    pub(crate) template_dir: Option<PathBuf>,
+
+    /// Print the JSON context the templates receive to stdout, and write
+    /// nothing: the reference for writing templates.
+    #[arg(long, conflicts_with_all = ["check", "dump_rendered"])]
+    pub(crate) print_context: bool,
+
+    /// Also write the files as the templates render them, before the syntax
+    /// check and the formatter, into this existing directory, which must be
+    /// apart from the output directory: what to look at when a template
+    /// produces code the formatter refuses.
+    #[arg(long, conflicts_with = "check")]
+    pub(crate) dump_rendered: Option<PathBuf>,
+
+    /// Write a template directory overriding nothing into this existing
+    /// directory, apart from the output directory, and generate nothing:
+    /// for each built-in template this target, layout and validation render, a file
+    /// at the path an override takes, extending the built-in and listing
+    /// every block it declares. Existing files are never overwritten.
+    #[arg(long, conflicts_with_all = ["check", "print_context", "dump_rendered"])]
+    pub(crate) dump_scaffold: Option<PathBuf>,
+}
+
+enum ValidatedInput {
+    OpenApi(roas_codegen::ValidatedSourceDocument),
+    AsyncApi(roas_codegen::asyncapi::ValidatedAsyncApiDocument),
+}
+
+impl ValidatedInput {
+    fn template_context(
+        &self,
+        config: &roas_codegen::Config,
+    ) -> Result<roas_codegen::TemplateContext, roas_codegen::GenerateError> {
+        match self {
+            ValidatedInput::OpenApi(doc) => roas_codegen::template_context(doc, config),
+            ValidatedInput::AsyncApi(doc) => roas_codegen::asyncapi::template_context(doc, config),
+        }
+    }
+
+    fn render(
+        &self,
+        config: &roas_codegen::Config,
+    ) -> Result<Vec<roas_codegen::GeneratedFile>, roas_codegen::GenerateError> {
+        match self {
+            ValidatedInput::OpenApi(doc) => roas_codegen::render(doc, config),
+            ValidatedInput::AsyncApi(doc) => roas_codegen::asyncapi::render(doc, config),
+        }
+    }
+
+    fn generate(
+        &self,
+        config: &roas_codegen::Config,
+    ) -> Result<roas_codegen::Generation, roas_codegen::GenerateError> {
+        match self {
+            ValidatedInput::OpenApi(doc) => generate(doc, config),
+            ValidatedInput::AsyncApi(doc) => roas_codegen::asyncapi::generate(doc, config),
+        }
+    }
+}
+
+struct CommonGenerate<'a> {
+    out: &'a Path,
+    config: Option<&'a Path>,
+    target: Option<GenerateTarget>,
+    label: Option<&'a str>,
+    validate: bool,
+    allow_codegen_extensions: bool,
+    strict: bool,
+    allow_partial: bool,
+    force: bool,
+    replace_source: bool,
+    check: bool,
+    template_dir: Option<&'a Path>,
+    print_context: bool,
+    dump_rendered: Option<&'a Path>,
+    dump_scaffold: Option<&'a Path>,
+}
+
 /// Read the description as bytes, so JSON can keep exact numbers, and give
 /// it the URI every schema id is built from.
 fn read_description(source: &InputSource, format: Option<InputFormat>) -> Result<(Input, Url)> {
@@ -622,21 +809,106 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         }
     };
 
-    let file = match &args.config {
+    let common = CommonGenerate {
+        out: &args.out,
+        config: args.config.as_deref(),
+        target: args.target,
+        label: args.label.as_deref(),
+        validate: args.validate,
+        allow_codegen_extensions: args.allow_codegen_extensions,
+        strict: args.strict,
+        allow_partial: args.allow_partial,
+        force: args.force,
+        replace_source: args.replace_source,
+        check: args.check,
+        template_dir: args.template_dir.as_deref(),
+        print_context: args.print_context,
+        dump_rendered: args.dump_rendered.as_deref(),
+        dump_scaffold: args.dump_scaffold.as_deref(),
+    };
+    finish_generate(
+        &source,
+        ValidatedInput::OpenApi(document),
+        &common,
+        yaml_overlay.as_deref(),
+    )
+}
+
+pub(crate) fn run_asyncapi_generate(mut args: AsyncApiGenerateArgs) -> Result<()> {
+    if args.out.as_os_str().is_empty() {
+        args.out = PathBuf::from(".");
+    }
+    let source = resolve_input_source(args.file.as_deref())?;
+    if let Some(given) = &args.label
+        && roas_codegen::manifest_name(&given.to_ascii_lowercase(), Target::Rust).is_err()
+    {
+        bail!(
+            "--label {given:?} must be non-empty and use only ASCII letters, digits, `-` and `_` (it is lowercased)"
+        );
+    }
+    let (input, uri) = read_description(&source, args.format)?;
+    let document = roas_codegen::asyncapi::AsyncApiDocument::parse(input, uri)
+        .with_context(|| format!("{}: cannot be read", source.display()))?;
+
+    let mut options = roas_codegen::asyncapi::generation_options();
+    for ignore in &args.ignore {
+        options |= roas_asyncapi::validation::ValidationOptions::from(*ignore);
+    }
+    let document = match roas_codegen::asyncapi::validate(document, options) {
+        Ok(document) => document,
+        Err(error) => {
+            for e in &error.errors {
+                eprintln!("- {e}");
+            }
+            bail!(
+                "{}: validation failed ({} error{}); nothing generated",
+                source.display(),
+                error.errors.len(),
+                if error.errors.len() == 1 { "" } else { "s" }
+            );
+        }
+    };
+
+    let common = CommonGenerate {
+        out: &args.out,
+        config: args.config.as_deref(),
+        target: args.target,
+        label: args.label.as_deref(),
+        validate: args.validate,
+        allow_codegen_extensions: args.allow_codegen_extensions,
+        strict: args.strict,
+        allow_partial: args.allow_partial,
+        force: args.force,
+        replace_source: args.replace_source,
+        check: args.check,
+        template_dir: args.template_dir.as_deref(),
+        print_context: args.print_context,
+        dump_rendered: args.dump_rendered.as_deref(),
+        dump_scaffold: args.dump_scaffold.as_deref(),
+    };
+    finish_generate(&source, ValidatedInput::AsyncApi(document), &common, None)
+}
+
+fn finish_generate(
+    source: &InputSource,
+    document: ValidatedInput,
+    args: &CommonGenerate<'_>,
+    yaml_overlay: Option<&Path>,
+) -> Result<()> {
+    let file = match args.config {
         Some(path) => ConfigFile::from_path(path)?,
         None => ConfigFile::default(),
     };
     // Labels name manifest files, which must not differ only in case.
     let label = args
         .label
-        .as_deref()
         .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| default_label(&source));
+        .unwrap_or_else(|| default_label(source));
     let mut flags = ConfigFile::default();
     flags.target = args.target.map(Target::from);
     flags.allow_codegen_extensions = args.allow_codegen_extensions.then_some(true);
     flags.validation = args.validate.then_some(true);
-    if let Some(dir) = &args.template_dir {
+    if let Some(dir) = args.template_dir {
         flags.template_dir =
             Some(std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?);
     }
@@ -654,9 +926,9 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         ),
         other => other.into(),
     })?;
-    if let Some(dir) = &args.dump_scaffold {
+    if let Some(dir) = args.dump_scaffold {
         // Not where generated files and their manifests live either.
-        if overlaps("--dump-scaffold", dir, &args.out)? {
+        if overlaps("--dump-scaffold", dir, args.out)? {
             bail!(
                 "--dump-scaffold {} overlaps the output directory {}; dump somewhere else",
                 dir.display(),
@@ -698,7 +970,7 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
     // another, which `roas_codegen` names.
     if cfg!(feature = "exact-numbers")
         && config.exact_numbers
-        && let Some(overlay) = &yaml_overlay
+        && let Some(overlay) = yaml_overlay
     {
         bail!(
             "`exact_numbers` needs every `--apply` overlay to be JSON, its numbers as written; {} is not",
@@ -706,7 +978,7 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         );
     }
     if args.print_context {
-        let context = roas_codegen::template_context(&document, &config)?;
+        let context = document.template_context(&config)?;
         println!("{}", serde_json::to_string_pretty(&context.context)?);
         // What was suppressed is missing from the context: say so, and
         // fail as a generation would.
@@ -727,17 +999,17 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(dir) = &args.dump_rendered {
+    if let Some(dir) = args.dump_rendered {
         // The dump is raw text with no ownership rules: it must not land
         // where generated files and their manifests live.
-        if overlaps("--dump-rendered", dir, &args.out)? {
+        if overlaps("--dump-rendered", dir, args.out)? {
             bail!(
                 "--dump-rendered {} overlaps the output directory {}; dump somewhere else",
                 dir.display(),
                 args.out.display()
             );
         }
-        let files = roas_codegen::render(&document, &config)?;
+        let files = document.render(&config)?;
         // Every intermediate directory along a rendered path must be a real
         // directory, never a symbolic link that could lead into `--out` or
         // elsewhere. Check every file before touching disk.
@@ -766,7 +1038,7 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
             eprintln!("rendered {}", path.display());
         }
     }
-    let generation = generate(&document, &config)?;
+    let generation = document.generate(&config)?;
     let mut errors = 0;
     let mut warnings = 0;
     for diagnostic in &generation.diagnostics {
@@ -834,11 +1106,10 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         }
         let mut check_options = WriteOptions::new(label.clone());
         check_options.allow_partial = args.allow_partial;
-        check_options.source_id = source_id(&source, &args.out);
+        check_options.source_id = source_id(source, args.out);
         check_options.replace_source = args.replace_source;
         check_options.overwrite_unowned = args.force;
-        let report =
-            check(&generation, &args.out, &check_options).map_err(|e| hint(&args.out, e))?;
+        let report = check(&generation, args.out, &check_options).map_err(|e| hint(args.out, e))?;
         if report.is_clean() {
             eprintln!("{}: up to date", args.out.display());
             return if failing > 0 {
@@ -873,8 +1144,8 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
     write_options.overwrite_unowned = args.force;
     write_options.replace_source = args.replace_source;
     write_options.allow_partial = args.allow_partial;
-    write_options.source_id = source_id(&source, &args.out);
-    let report = write(&generation, &args.out, &write_options).map_err(|e| hint(&args.out, e))?;
+    write_options.source_id = source_id(source, args.out);
+    let report = write(&generation, args.out, &write_options).map_err(|e| hint(args.out, e))?;
     for path in &report.kept_edited {
         eprintln!(
             "warning: {} is no longer generated but was edited, so it was kept and is no longer tracked",
