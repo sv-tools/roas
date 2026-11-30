@@ -114,15 +114,18 @@ component_management:
         - crates/roas-overlay/src/lib.rs
         - crates/roas-overlay/src/apply.rs
         - crates/roas-overlay/src/validation.rs
+        - crates/roas-overlay/src/common.rs
         - crates/roas-overlay/src/common/**
     - component_id: overlay-v1_0
       name: overlay-v1.0
       paths:
+        - crates/roas-overlay/src/v1_0.rs
         - crates/roas-overlay/src/v1_0/**
         - crates/roas-overlay/tests/v1_0_test.rs
     - component_id: overlay-v1_1
       name: overlay-v1.1
       paths:
+        - crates/roas-overlay/src/v1_1.rs
         - crates/roas-overlay/src/v1_1/**
         - crates/roas-overlay/tests/v1_1_test.rs
     - component_id: overlay-v1_2
@@ -138,6 +141,7 @@ component_management:
       paths:
         - crates/roas-arazzo/src/lib.rs
         - crates/roas-arazzo/src/validation.rs
+        - crates/roas-arazzo/src/common.rs
         - crates/roas-arazzo/src/common/**
         - crates/roas-arazzo/src/source_map.rs
         - crates/roas-arazzo/src/source_map/**
@@ -145,11 +149,13 @@ component_management:
     - component_id: arazzo-v1_0
       name: arazzo-v1.0
       paths:
+        - crates/roas-arazzo/src/v1_0.rs
         - crates/roas-arazzo/src/v1_0/**
         - crates/roas-arazzo/tests/v1_0_test.rs
     - component_id: arazzo-v1_1
       name: arazzo-v1.1
       paths:
+        - crates/roas-arazzo/src/v1_1.rs
         - crates/roas-arazzo/src/v1_1/**
         - crates/roas-arazzo/tests/v1_1_test.rs
 
@@ -157,6 +163,7 @@ component_management:
     - component_id: asyncapi-v2_6
       name: asyncapi-v2.6
       paths:
+        - crates/roas-asyncapi/src/v2_6.rs
         - crates/roas-asyncapi/src/v2_6/**
         - crates/roas-asyncapi/tests/v2_6_test.rs
     - component_id: asyncapi-common
@@ -164,14 +171,17 @@ component_management:
       paths:
         - crates/roas-asyncapi/src/lib.rs
         - crates/roas-asyncapi/src/validation.rs
+        - crates/roas-asyncapi/src/common.rs
         - crates/roas-asyncapi/src/common/**
     - component_id: asyncapi-v3_0
       name: asyncapi-v3.0
       paths:
+        - crates/roas-asyncapi/src/v3_0.rs
         - crates/roas-asyncapi/src/v3_0/**
         - crates/roas-asyncapi/tests/v3_0_test.rs
     - component_id: asyncapi-v3_1
       name: asyncapi-v3.1
       paths:
+        - crates/roas-asyncapi/src/v3_1.rs
         - crates/roas-asyncapi/src/v3_1/**
         - crates/roas-asyncapi/tests/v3_1_test.rs
