@@ -10,11 +10,12 @@
 use crate::apply::ActionReferenceError;
 use crate::v1_2::components::{Components, find_reusable_action};
 use crate::validation::{Context, ValidateWithContext};
-use serde::de::Error as _;
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct Action {
@@ -275,26 +276,130 @@ impl<'de> Deserialize<'de> for ActionItem {
     /// An entry with `$ref` is a reference, any other an inline action.
     /// A reference that also sets `update`, `copy` or `remove` is
     /// rejected during deserialization rather than kept in `extensions`
-    /// for validation.
+    /// for validation. Streams keys through `MapAccess` so duplicate keys
+    /// are rejected rather than silently overwritten.
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(de)?;
-        if value.get("$ref").is_none() {
-            return Action::deserialize(value)
-                .map(ActionItem::Action)
-                .map_err(D::Error::custom);
+        struct ActionItemVisitor;
+
+        impl<'de> Visitor<'de> for ActionItemVisitor {
+            type Value = ActionItem;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an Action Object or Reusable Action Reference Object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut reference: Option<String> = None;
+                let mut target: Option<String> = None;
+                let mut description: Option<Option<String>> = None;
+                let mut update: Option<Value> = None;
+                let mut copy: Option<Value> = None;
+                let mut remove: Option<Value> = None;
+                let mut extensions: BTreeMap<String, Value> = BTreeMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "$ref" => {
+                            if reference.is_some() {
+                                return Err(A::Error::duplicate_field("$ref"));
+                            }
+                            reference = Some(map.next_value()?);
+                        }
+                        "target" => {
+                            if target.is_some() {
+                                return Err(A::Error::duplicate_field("target"));
+                            }
+                            target = Some(map.next_value()?);
+                        }
+                        "description" => {
+                            if description.is_some() {
+                                return Err(A::Error::duplicate_field("description"));
+                            }
+                            description = Some(map.next_value()?);
+                        }
+                        "update" => {
+                            if update.is_some() {
+                                return Err(A::Error::duplicate_field("update"));
+                            }
+                            update = Some(map.next_value()?);
+                        }
+                        "copy" => {
+                            if copy.is_some() {
+                                return Err(A::Error::duplicate_field("copy"));
+                            }
+                            copy = Some(map.next_value()?);
+                        }
+                        "remove" => {
+                            if remove.is_some() {
+                                return Err(A::Error::duplicate_field("remove"));
+                            }
+                            remove = Some(map.next_value()?);
+                        }
+                        _ => {
+                            if extensions.contains_key(key.as_str()) {
+                                return Err(A::Error::custom(format_args!(
+                                    "duplicate field `{key}`"
+                                )));
+                            }
+                            let value: Value = map.next_value()?;
+                            extensions.insert(key, value);
+                        }
+                    }
+                }
+
+                let extensions = if extensions.is_empty() {
+                    None
+                } else {
+                    Some(extensions)
+                };
+
+                if let Some(reference) = reference {
+                    let forbidden = [
+                        (OPERATION_FIELDS[0], update.is_some()),
+                        (OPERATION_FIELDS[1], copy.is_some()),
+                        (OPERATION_FIELDS[2], remove.is_some()),
+                    ]
+                    .into_iter()
+                    .find_map(|(field, present)| present.then_some(field));
+                    if let Some(field) = forbidden {
+                        return Err(A::Error::custom(format!(
+                            "a Reusable Action Reference Object (`$ref`) cannot set `{field}`; \
+                             set it in the reusable action's `fields`",
+                        )));
+                    }
+                    let target = target.ok_or_else(|| A::Error::missing_field("target"))?;
+                    return Ok(ActionItem::Reference(ReusableActionReference {
+                        reference,
+                        target,
+                        description: description.flatten(),
+                        extensions,
+                    }));
+                }
+
+                let target = target.ok_or_else(|| A::Error::missing_field("target"))?;
+                let copy = copy
+                    .map(Option::<String>::deserialize)
+                    .transpose()
+                    .map_err(A::Error::custom)?
+                    .flatten();
+                let remove = remove
+                    .map(Option::<bool>::deserialize)
+                    .transpose()
+                    .map_err(A::Error::custom)?
+                    .flatten();
+
+                Ok(ActionItem::Action(Action {
+                    target,
+                    description: description.flatten(),
+                    update,
+                    copy,
+                    remove,
+                    extensions,
+                }))
+            }
         }
-        let operation_field = OPERATION_FIELDS
-            .iter()
-            .find(|field| value.get(**field).is_some());
-        if let Some(field) = operation_field {
-            return Err(D::Error::custom(format!(
-                "a Reusable Action Reference Object (`$ref`) cannot set `{field}`; \
-                 set it in the reusable action's `fields`",
-            )));
-        }
-        ReusableActionReference::deserialize(value)
-            .map(ActionItem::Reference)
-            .map_err(D::Error::custom)
+
+        de.deserialize_map(ActionItemVisitor)
     }
 }
 
@@ -382,6 +487,97 @@ mod tests {
         let err = serde_json::from_value::<ActionItem>(json!({ "$ref": "#/components/actions/a" }))
             .unwrap_err();
         assert!(err.to_string().contains("target"), "got: {err}");
+    }
+
+    #[test]
+    fn deserialize_action_item_rejects_duplicate_keys() {
+        let cases = [
+            (
+                r#"{"target":"$.a","target":"$.b","remove":true}"#,
+                "duplicate field `target`",
+            ),
+            (
+                r#"{"target":"$.a","description":null,"description":"x","remove":true}"#,
+                "duplicate field `description`",
+            ),
+            (
+                r#"{"target":"$.a","update":null,"update":{"k":1}}"#,
+                "duplicate field `update`",
+            ),
+            (
+                r#"{"target":"$.a","copy":"$.x","copy":"$.y"}"#,
+                "duplicate field `copy`",
+            ),
+            (
+                r#"{"target":"$.a","remove":true,"remove":false}"#,
+                "duplicate field `remove`",
+            ),
+            (
+                r#"{"target":"$.a","remove":true,"x-a":1,"x-a":2}"#,
+                "duplicate field `x-a`",
+            ),
+            (
+                r#"{"target":"$.a","remove":true,"extra":1,"extra":2}"#,
+                "duplicate field `extra`",
+            ),
+            (
+                r##"{"$ref":"#/components/actions/a","$ref":"#/components/actions/b","target":"$"}"##,
+                "duplicate field `$ref`",
+            ),
+            (
+                r##"{"$ref":"#/components/actions/a","target":"$.a","target":"$.b"}"##,
+                "duplicate field `target`",
+            ),
+            (
+                r##"{"$ref":"#/components/actions/a","target":"$","x-k":1,"x-k":2}"##,
+                "duplicate field `x-k`",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let err = serde_json::from_str::<ActionItem>(raw).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "input {raw}: expected {expected:?}, got: {err}",
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_action_item_preserves_update_null_copy_unknown_and_ref_order() {
+        let item: ActionItem = serde_json::from_str(
+            r#"{"target":"$.info.summary","update":null,"x-ext":1,"stray":2}"#,
+        )
+        .unwrap();
+        let ActionItem::Action(action) = item else {
+            panic!("expected inline action");
+        };
+        assert_eq!(action.update, Some(Value::Null));
+        assert_eq!(
+            action.extensions,
+            Some(BTreeMap::from([
+                ("stray".to_owned(), json!(2)),
+                ("x-ext".to_owned(), json!(1)),
+            ])),
+        );
+
+        let item: ActionItem =
+            serde_json::from_str(r#"{"target":"$.dst","copy":"$.src","description":"d"}"#).unwrap();
+        let ActionItem::Action(action) = item else {
+            panic!("expected inline action");
+        };
+        assert_eq!(action.copy.as_deref(), Some("$.src"));
+        assert_eq!(action.description.as_deref(), Some("d"));
+
+        // Operation field before `$ref` is still rejected as a forbidden sibling.
+        let err = serde_json::from_str::<ActionItem>(
+            r##"{"copy":true,"$ref":"#/components/actions/a","target":"$"}"##,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot set `copy`"), "got: {err}");
+
+        // Non-object input invokes `expecting`.
+        let err = serde_json::from_str::<ActionItem>("42").unwrap_err();
+        assert!(err.to_string().contains("Action Object"), "got: {err}");
     }
 
     #[test]

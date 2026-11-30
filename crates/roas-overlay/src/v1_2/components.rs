@@ -8,10 +8,11 @@ use crate::apply::ActionReferenceError;
 use crate::common::apply::{present_value, unescape_pointer_segment};
 use crate::v1_2::action::validate_operation_fields;
 use crate::validation::{Context, ValidateWithContext};
-use serde::de::Error as _;
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// The Components Object.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
@@ -113,18 +114,106 @@ pub struct ReusableAction {
 
 /// `fields` as [`ReusableActionFields`], rejecting `target` during
 /// deserialization rather than keeping it in `extensions` for validation:
-/// the reference supplies the target.
+/// the reference supplies the target. Streams keys through `MapAccess` so
+/// duplicate keys are rejected rather than silently overwritten.
 fn fields_without_target<'de, D: Deserializer<'de>>(
     de: D,
 ) -> Result<Option<ReusableActionFields>, D::Error> {
-    let value = Value::deserialize(de)?;
-    if value.get("target").is_some() {
-        return Err(D::Error::custom(
-            "a Reusable Action Object's `fields` cannot set `target`; \
-             the Reusable Action Reference Object supplies it",
-        ));
+    struct FieldsVisitor;
+
+    impl<'de> Visitor<'de> for FieldsVisitor {
+        type Value = ReusableActionFields;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a Reusable Action Object's `fields` map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut description: Option<Option<String>> = None;
+            let mut update: Option<Value> = None;
+            let mut copy: Option<Option<String>> = None;
+            let mut remove: Option<Option<bool>> = None;
+            let mut extensions: BTreeMap<String, Value> = BTreeMap::new();
+
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "target" => {
+                        return Err(A::Error::custom(
+                            "a Reusable Action Object's `fields` cannot set `target`; \
+                             the Reusable Action Reference Object supplies it",
+                        ));
+                    }
+                    "description" => {
+                        if description.is_some() {
+                            return Err(A::Error::duplicate_field("description"));
+                        }
+                        description = Some(map.next_value()?);
+                    }
+                    "update" => {
+                        if update.is_some() {
+                            return Err(A::Error::duplicate_field("update"));
+                        }
+                        update = Some(map.next_value()?);
+                    }
+                    "copy" => {
+                        if copy.is_some() {
+                            return Err(A::Error::duplicate_field("copy"));
+                        }
+                        copy = Some(map.next_value()?);
+                    }
+                    "remove" => {
+                        if remove.is_some() {
+                            return Err(A::Error::duplicate_field("remove"));
+                        }
+                        remove = Some(map.next_value()?);
+                    }
+                    _ => {
+                        if extensions.contains_key(key.as_str()) {
+                            return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
+                        }
+                        let value: Value = map.next_value()?;
+                        extensions.insert(key, value);
+                    }
+                }
+            }
+
+            Ok(ReusableActionFields {
+                description: description.flatten(),
+                update,
+                copy: copy.flatten(),
+                remove: remove.flatten(),
+                extensions: if extensions.is_empty() {
+                    None
+                } else {
+                    Some(extensions)
+                },
+            })
+        }
     }
-    Option::<ReusableActionFields>::deserialize(value).map_err(D::Error::custom)
+
+    struct OptFieldsVisitor;
+
+    impl<'de> Visitor<'de> for OptFieldsVisitor {
+        type Value = Option<ReusableActionFields>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional Reusable Action Object's `fields` map")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, de: D2) -> Result<Self::Value, D2::Error> {
+            de.deserialize_map(FieldsVisitor).map(Some)
+        }
+    }
+
+    de.deserialize_option(OptFieldsVisitor)
 }
 
 impl ValidateWithContext for ReusableAction {
@@ -261,6 +350,70 @@ mod tests {
             err.to_string().contains("cannot set `target`"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn deserialize_rejects_duplicate_keys_in_fields() {
+        let cases = [
+            (
+                r#"{"actions":{"a":{"fields":{"description":"x","description":"y"}}}}"#,
+                "duplicate field `description`",
+            ),
+            (
+                r#"{"actions":{"a":{"fields":{"update":null,"update":{"k":1}}}}}"#,
+                "duplicate field `update`",
+            ),
+            (
+                r#"{"actions":{"a":{"fields":{"copy":"$.a","copy":"$.b"}}}}"#,
+                "duplicate field `copy`",
+            ),
+            (
+                r#"{"actions":{"a":{"fields":{"remove":true,"remove":false}}}}"#,
+                "duplicate field `remove`",
+            ),
+            (
+                r#"{"actions":{"a":{"fields":{"x-a":1,"x-a":2}}}}"#,
+                "duplicate field `x-a`",
+            ),
+            (
+                r#"{"actions":{"a":{"fields":{"extra":1,"extra":2}}}}"#,
+                "duplicate field `extra`",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let err = serde_json::from_str::<Components>(raw).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "input {raw}: expected {expected:?}, got: {err}",
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_fields_handles_null_copy_remove_unknown_and_non_map() {
+        let null_fields: Components =
+            serde_json::from_str(r#"{"actions":{"a":{"fields":null}}}"#).unwrap();
+        assert!(null_fields.actions["a"].fields.is_none());
+
+        let populated: Components = serde_json::from_str(
+            r#"{"actions":{"a":{"fields":{"description":"d","copy":"$.src","remove":false,"x-a":1,"stray":2}}}}"#,
+        )
+        .unwrap();
+        let fields = populated.actions["a"].fields.as_ref().unwrap();
+        assert_eq!(fields.description.as_deref(), Some("d"));
+        assert_eq!(fields.copy.as_deref(), Some("$.src"));
+        assert_eq!(fields.remove, Some(false));
+        assert_eq!(
+            fields.extensions,
+            Some(BTreeMap::from([
+                ("stray".to_owned(), json!(2)),
+                ("x-a".to_owned(), json!(1)),
+            ])),
+        );
+
+        let err =
+            serde_json::from_str::<Components>(r#"{"actions":{"a":{"fields":42}}}"#).unwrap_err();
+        assert!(err.to_string().contains("`fields` map"), "got: {err}");
     }
 
     #[test]

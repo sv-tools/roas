@@ -34,6 +34,14 @@ fn map_reusables<A, B: From<A>>(values: Vec<ReusableOr<A>>) -> Vec<ReusableOr<B>
 }
 
 impl From<v1_0::Description> for v1_1::Description {
+    /// Upconvert an Arazzo v1.0 description to v1.1.
+    ///
+    /// Validate the v1.0 description before upconverting if you need strict
+    /// v1.0 diagnostics: because `From` is infallible, it cannot reject
+    /// invalid v1.0 `Criterion` `version` combinations (such as `version`
+    /// paired with `type: simple`, `type: regex`, a nested expression-type
+    /// object, or an omitted `type`) and strips unknown non-`x-` fields
+    /// preserved for round-tripping.
     fn from(d: v1_0::Description) -> Self {
         v1_1::Description {
             // v1.0 documents upconvert to the minimum v1.1 version.

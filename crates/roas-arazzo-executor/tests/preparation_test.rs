@@ -128,7 +128,7 @@ fn prepared_runs_are_independent_and_preserve_runtime_recovery() {
 fn shared_actions_validate_without_manufacturing_step_dependencies() {
     let mut value = document(json!([
         { "stepId": "a", "operationId": "check" },
-        { "stepId": "b", "operationId": "check", "outputs": { "ready": true } }
+        { "stepId": "b", "operationId": "check", "outputs": { "ready": "$response.body#/ready" } }
     ]));
     value["workflows"][0]["successActions"] = json!([{ "name": "end", "type": "end", "criteria": [
         { "condition": "$steps.a.outputs.ready && $steps.b.outputs.ready" }
@@ -137,7 +137,11 @@ fn shared_actions_validate_without_manufacturing_step_dependencies() {
     let options = options();
     let report = prepare(&description, &options)
         .unwrap()
-        .execute(&mut Fake::new().reply(200, &json!({})).reply(200, &json!({})))
+        .execute(
+            &mut Fake::new()
+                .reply(200, &json!({}))
+                .reply(200, &json!({ "ready": true })),
+        )
         .unwrap();
     assert_eq!(
         report
@@ -796,18 +800,24 @@ fn checked_implicit_dependencies_match_legacy_order_and_report_cycles() {
     let mut value = document(json!([
         { "stepId": "b", "operationId": "check", "successCriteria": [{ "condition": "$steps.a.outputs.ready == true" }],
           "parameters": [{ "name": "value", "in": "query", "value": "$steps.a.outputs.ready" }] },
-        { "stepId": "a", "operationId": "check", "outputs": { "ready": true } }
+        { "stepId": "a", "operationId": "check", "outputs": { "ready": "$response.body#/ready" } }
     ]));
     let description = serde_json::from_value(value.clone()).unwrap();
     let options = options();
     let prepared = prepare(&description, &options)
         .unwrap()
-        .execute(&mut Fake::new().reply(200, &json!({})).reply(200, &json!({})))
+        .execute(
+            &mut Fake::new()
+                .reply(200, &json!({ "ready": true }))
+                .reply(200, &json!({})),
+        )
         .unwrap();
     let legacy = roas_arazzo_executor::execute(
         &description,
         &options,
-        &mut Fake::new().reply(200, &json!({})).reply(200, &json!({})),
+        &mut Fake::new()
+            .reply(200, &json!({ "ready": true }))
+            .reply(200, &json!({})),
     )
     .unwrap();
     assert!(prepared.is_success() && legacy.is_success());
@@ -992,7 +1002,7 @@ fn syntax_offsets_are_structured_and_displayed_once() {
 fn shared_cached_conditions_are_checked_in_each_workflow_scope() {
     let condition = "true || $steps.only_in_a.outputs.value";
     let mut value = document(json!([
-        { "stepId": "only_in_a", "operationId": "check", "outputs": { "value": true } },
+        { "stepId": "only_in_a", "operationId": "check", "outputs": { "value": "$response.body#/value" } },
         { "stepId": "call", "workflowId": "b" }
     ]));
     value["components"] = json!({ "successActions": { "done": {
@@ -1017,7 +1027,11 @@ fn shared_cached_conditions_are_checked_in_each_workflow_scope() {
     assert!(
         prepare(&description, &options())
             .unwrap()
-            .execute(&mut Fake::new().reply(200, &json!({})).reply(200, &json!({})),)
+            .execute(
+                &mut Fake::new()
+                    .reply(200, &json!({ "value": true }))
+                    .reply(200, &json!({})),
+            )
             .unwrap()
             .is_success()
     );

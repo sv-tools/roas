@@ -139,6 +139,18 @@ impl ValueOrSelector {
     pub fn literal(value: impl Into<serde_json::Value>) -> Self {
         ValueOrSelector::Literal(value.into())
     }
+
+    /// Validate an entry of `Step.outputs` or `Workflow.outputs`, which
+    /// Arazzo v1.1 restricts to a runtime expression string or a [`Selector`].
+    pub(crate) fn validate_output_with_context(&self, ctx: &mut Context) {
+        match self {
+            ValueOrSelector::Selector(s) => s.validate_with_context(ctx),
+            ValueOrSelector::Literal(v) if !v.is_string() => {
+                ctx.error("output value must be a runtime expression string or a Selector object");
+            }
+            ValueOrSelector::Literal(_) => {}
+        }
+    }
 }
 
 /// Whether a JSON object looks like a [`Selector`] (either complete, or a

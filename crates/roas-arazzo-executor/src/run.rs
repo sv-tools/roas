@@ -34,6 +34,8 @@ struct Limits {
     steps: usize,
     depth: usize,
     retries: u32,
+    /// Consecutive non-matching messages a receive step may pass over.
+    mismatches: usize,
     /// How long the whole run may take; `None` is no limit.
     time: Option<Duration>,
     /// How many requests may be in flight at once.
@@ -46,6 +48,7 @@ impl Default for Limits {
             steps: 1_000,
             depth: 8,
             retries: 10,
+            mismatches: 10_000,
             time: None,
             parallel: 1,
         }
@@ -261,6 +264,14 @@ impl Options {
     #[must_use]
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.limits.retries = retries;
+        self
+    }
+
+    /// The most consecutive non-matching messages a receive step may pass over
+    /// while waiting for its `correlationId` (default: 10,000).
+    #[must_use]
+    pub fn max_correlation_mismatches(mut self, mismatches: usize) -> Self {
+        self.limits.mismatches = mismatches;
         self
     }
 
@@ -484,6 +495,8 @@ struct Listening {
     expected: Option<Value>,
     /// Where the channel's messages carry their correlation id.
     locations: Vec<String>,
+    /// Consecutive non-matching messages passed over on this receive.
+    mismatches: usize,
 }
 
 /// What a step's completion needs beyond what the step itself says.
@@ -1294,14 +1307,19 @@ impl<'d> Run<'d> {
     /// nothing came within the timeout.
     ///
     /// A message whose correlation id is not the one the step waits for
-    /// is passed over: the next advance asks for another. A message that
-    /// is, or none at all, completes the receive step — its criteria,
-    /// outputs and actions — at the point the run needed it.
+    /// is passed over: the next advance asks for another — unless the step's
+    /// non-zero `timeout` has already elapsed (in which case the receive
+    /// completes as timed out) or the run reaches
+    /// [`Options::max_correlation_mismatches`] (raising
+    /// [`ExecutionError::Limit`]). A message that matches, or none at all,
+    /// completes the receive step — its criteria, outputs and actions — at
+    /// the point the run needed it.
     ///
     /// # Errors
     ///
     /// As [`Run::supply`]; [`ExecutionError::NotWaiting`] when no message
-    /// was asked for.
+    /// was asked for, or [`ExecutionError::Limit`] when consecutive
+    /// non-matching messages exceed [`Options::max_correlation_mismatches`].
     pub fn deliver(&mut self, message: Option<IncomingMessage>) -> Result<(), ExecutionError> {
         if self.halted {
             return Err(ExecutionError::Stopped);
@@ -1330,15 +1348,32 @@ impl<'d> Run<'d> {
         else {
             return Err(ExecutionError::NotWaiting);
         };
-        let message = message.map(|message| expression::Message {
+        let mut message = message.map(|message| expression::Message {
             payload: message.payload_value(),
             headers: message.headers,
         });
-        if let Some(message) = &message
-            && !correlates(&frame.listening[at], message)
+        if let Some(incoming) = &message
+            && !correlates(&frame.listening[at], incoming)
         {
-            // Not the one this step waits for: ask again.
-            return Ok(());
+            let listening = &mut frame.listening[at];
+            let timed_out = listening.timeout.is_some_and(|timeout| {
+                !timeout.is_zero() && listening.started.elapsed() >= timeout
+            });
+            if timed_out {
+                // The step's timeout has already elapsed: complete as timed out
+                // rather than continuing to consume non-matching messages.
+                message = None;
+            } else {
+                if listening.mismatches >= self.options.limits.mismatches {
+                    return Err(ExecutionError::Limit {
+                        limit: "correlation mismatch",
+                        at: self.options.limits.mismatches,
+                    });
+                }
+                listening.mismatches += 1;
+                // Not the one this step waits for: ask again.
+                return Ok(());
+            }
         }
         let mut listening = frame.listening.remove(at);
         self.closing.push(subscription);
@@ -1532,6 +1567,7 @@ impl<'d> Run<'d> {
             timeout,
             expected,
             locations: resolved.correlation,
+            mismatches: 0,
         });
         self.apply(Action::Advance)?;
         Ok(Progress::Subscribe(Subscription {
@@ -3415,5 +3451,198 @@ mod tests {
             serde_json::from_value(json!({ "reference": "$components.successActions.done" }))
                 .unwrap();
         assert_eq!(success_action(&action, &description).unwrap().name, "done");
+    }
+
+    struct FloodingMessages {
+        received: usize,
+        unsubscribed: Vec<SubscriptionId>,
+        sleep_per_receive: Option<Duration>,
+    }
+
+    impl crate::MessageClient for FloodingMessages {
+        fn publish(&mut self, _: &OutgoingMessage) -> Result<(), crate::ClientError> {
+            Ok(())
+        }
+
+        fn subscribe(&mut self, _: &Subscription) -> Result<(), crate::ClientError> {
+            Ok(())
+        }
+
+        fn receive(
+            &mut self,
+            _: SubscriptionId,
+            _: Option<Duration>,
+        ) -> Result<Option<IncomingMessage>, crate::ClientError> {
+            self.received += 1;
+            if let Some(delay) = self.sleep_per_receive {
+                std::thread::sleep(delay);
+            }
+            Ok(Some(
+                IncomingMessage::json(&json!({ "seq": self.received }))
+                    .header("correlationId", "other"),
+            ))
+        }
+
+        fn unsubscribe(&mut self, subscription: SubscriptionId) {
+            self.unsubscribed.push(subscription);
+        }
+    }
+
+    fn receive_description(timeout_ms: Option<i64>) -> (Description, Options) {
+        let mut step = json!({
+            "stepId": "listen",
+            "operationId": "watch",
+            "action": "receive",
+            "correlationId": "wanted"
+        });
+        if let Some(ms) = timeout_ms {
+            step["timeout"] = json!(ms);
+        }
+        let description: Description = serde_json::from_value(json!({
+            "arazzo": "1.1.0",
+            "info": { "title": "T", "version": "1" },
+            "sourceDescriptions": [{ "name": "bus", "url": "https://x.test/asyncapi.json", "type": "asyncapi" }],
+            "workflows": [{ "workflowId": "w", "steps": [step] }]
+        }))
+        .unwrap();
+        let options = Options::new().source(
+            "bus",
+            "https://x.test/asyncapi.json",
+            json!({
+                "asyncapi": "3.0.0",
+                "info": { "title": "Bus", "version": "1" },
+                "channels": {
+                    "events": {
+                        "address": "events",
+                        "messages": {
+                            "ev": {
+                                "correlationId": { "location": "$message.header#/correlationId" },
+                                "payload": {}
+                            }
+                        }
+                    }
+                },
+                "operations": {
+                    "watch": {
+                        "action": "send",
+                        "channel": { "$ref": "#/channels/events" },
+                        "messages": [{ "$ref": "#/channels/events/messages/ev" }]
+                    }
+                }
+            }),
+        );
+        (description, options)
+    }
+
+    #[test]
+    fn receive_times_out_cleanly_under_continuous_non_matching_messages() {
+        let (description, options) = receive_description(Some(20));
+        let mut messages = FloodingMessages {
+            received: 0,
+            unsubscribed: Vec::new(),
+            sleep_per_receive: Some(Duration::from_millis(5)),
+        };
+        let report = crate::execute_with_messages(
+            &description,
+            &options,
+            &mut crate::testing::Fake::new(),
+            &mut messages,
+        )
+        .expect("timed-out receive finishes with a failed report, not an engine error");
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.steps.len(), 1);
+        assert!(!report.steps[0].passed);
+        assert_eq!(
+            report.steps[0].performed,
+            Performed::Message {
+                action: "receive".to_owned(),
+                channel: "events".to_owned(),
+                delivered: false,
+            }
+        );
+        assert!(messages.received >= 1 && messages.received < 100);
+        assert_eq!(messages.unsubscribed, [SubscriptionId(1)]);
+    }
+
+    #[test]
+    fn receive_without_timeout_stops_at_correlation_mismatch_limit() {
+        let (description, base_options) = receive_description(None);
+
+        // Custom cap: allows `cap` mismatches and stops on the next one.
+        let options = base_options.clone().max_correlation_mismatches(5);
+        let mut run = Run::start(&description, &options).unwrap();
+        assert!(matches!(run.advance(), Ok(Progress::Subscribe(_))));
+        for _ in 0..5 {
+            assert!(matches!(run.advance(), Ok(Progress::Receive { .. })));
+            run.deliver(Some(
+                IncomingMessage::json(&json!({})).header("correlationId", "other"),
+            ))
+            .unwrap();
+        }
+        // A matching message right after `cap` mismatches still succeeds.
+        assert!(matches!(run.advance(), Ok(Progress::Receive { .. })));
+        run.deliver(Some(
+            IncomingMessage::json(&json!({})).header("correlationId", "wanted"),
+        ))
+        .unwrap();
+        assert!(matches!(run.advance(), Ok(Progress::Unsubscribe(_))));
+        let Ok(Progress::Done(report)) = run.advance() else {
+            panic!("expected completion");
+        };
+        assert!(report.is_success());
+
+        // Exceeding the custom cap stops cleanly and closes the subscription.
+        let mut messages = FloodingMessages {
+            received: 0,
+            unsubscribed: Vec::new(),
+            sleep_per_receive: None,
+        };
+        let failure = crate::execute_with_messages(
+            &description,
+            &options,
+            &mut crate::testing::Fake::new(),
+            &mut messages,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                failure.error,
+                ExecutionError::Limit {
+                    limit: "correlation mismatch",
+                    at: 5
+                }
+            ),
+            "got: {}",
+            failure.error
+        );
+        assert_eq!(messages.received, 6);
+        assert_eq!(messages.unsubscribed, [SubscriptionId(1)]);
+
+        // Default cap (10,000) bounds a zero-delay flooding broker without timeout.
+        let mut flood = FloodingMessages {
+            received: 0,
+            unsubscribed: Vec::new(),
+            sleep_per_receive: None,
+        };
+        let failure = crate::execute_with_messages(
+            &description,
+            &base_options,
+            &mut crate::testing::Fake::new(),
+            &mut flood,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                failure.error,
+                ExecutionError::Limit {
+                    limit: "correlation mismatch",
+                    at: 10_000
+                }
+            ),
+            "got: {}",
+            failure.error
+        );
+        assert_eq!(flood.received, 10_001);
+        assert_eq!(flood.unsubscribed, [SubscriptionId(1)]);
     }
 }

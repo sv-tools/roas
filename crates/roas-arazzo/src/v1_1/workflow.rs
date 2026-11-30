@@ -106,7 +106,9 @@ impl ValidateWithContext for Workflow {
 
         ctx.validate_map_keys("outputs", &self.outputs);
         for (name, output) in &self.outputs {
-            ctx.in_key("outputs", name, |ctx| output.validate_with_context(ctx));
+            ctx.in_key("outputs", name, |ctx| {
+                output.validate_output_with_context(ctx);
+            });
         }
         ctx.validate_unknown_fields(&self.extensions);
     }
@@ -191,6 +193,41 @@ mod tests {
         .unwrap();
         assert!(matches!(wf.outputs["token"], ValueOrSelector::Literal(_)));
         assert!(validate(&wf).is_empty());
+    }
+
+    #[test]
+    fn non_string_literal_outputs_are_rejected() {
+        let wf: Workflow = serde_json::from_value(json!({
+            "workflowId": "w",
+            "steps": [ { "stepId": "s", "workflowId": "x" } ],
+            "outputs": {
+                "ok": "$steps.s.outputs.id",
+                "sel": { "context": "$steps.s.outputs.body", "selector": "$.id", "type": "jsonpath" },
+                "num": 7,
+                "flag": false,
+                "nothing": null,
+                "list": ["a"],
+                "obj": { "a": 1 },
+            },
+        }))
+        .unwrap();
+        let errs = validate(&wf);
+        for key in ["num", "flag", "nothing", "list", "obj"] {
+            assert!(
+                errs.iter().any(|e| {
+                    e == &format!(
+                        "#.workflows[0].outputs.{key}: output value must be a runtime expression string or a Selector object"
+                    )
+                }),
+                "missing error for `{key}` in {errs:?}"
+            );
+        }
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.contains(".outputs.ok") || e.contains(".outputs.sel")),
+            "unexpected error for valid outputs: {errs:?}"
+        );
     }
 
     #[test]
