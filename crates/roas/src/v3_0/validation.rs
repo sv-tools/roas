@@ -13,10 +13,11 @@
 //!   non-openIdConnect schemes.
 
 use lazy_regex::regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::common::reference::RefOr;
-use crate::common::reference::ResolveReference;
+use crate::common::reference::{RefOr, ResolveReference, is_internal_pointer};
+use crate::loader::Loader;
 use crate::v3_0::parameter::{InCookie, InHeader, InPath, InQuery, Parameter};
 use crate::v3_0::path_item::PathItem;
 use crate::v3_0::security_scheme::SecurityScheme;
@@ -33,20 +34,31 @@ use crate::validation::{Context, PushError};
 /// parameter error for a template variable that may well be defined in the
 /// external document we agreed to skip.
 enum ResolvedParam<'a> {
-    Item(&'a Parameter),
+    Item(Cow<'a, Parameter>),
     UnresolvedInternal,
     UnresolvedExternal,
 }
 
-fn resolve_parameter<'a>(spec: &'a Spec, p: &'a RefOr<Parameter>) -> ResolvedParam<'a> {
+fn resolve_parameter<'a>(
+    spec: &'a Spec,
+    loader: Option<&mut Loader>,
+    ignore_external: bool,
+    p: &'a RefOr<Parameter>,
+) -> ResolvedParam<'a> {
     match p {
-        RefOr::Item(p) => ResolvedParam::Item(p),
+        RefOr::Item(p) => ResolvedParam::Item(Cow::Borrowed(p)),
         RefOr::Ref(r) => {
-            if r.reference.starts_with("#/") {
+            if is_internal_pointer(&r.reference) {
                 match <Spec as ResolveReference<Parameter>>::resolve_reference(spec, &r.reference) {
-                    Some(p) => ResolvedParam::Item(p),
+                    Some(p) => ResolvedParam::Item(Cow::Borrowed(p)),
                     None => ResolvedParam::UnresolvedInternal,
                 }
+            } else if ignore_external {
+                ResolvedParam::UnresolvedExternal
+            } else if let Some(loader) = loader
+                && let Ok(param) = loader.resolve_reference_as::<Parameter>(&r.reference)
+            {
+                ResolvedParam::Item(Cow::Owned(param))
             } else {
                 ResolvedParam::UnresolvedExternal
             }
@@ -125,11 +137,12 @@ pub fn validate_operation_parameters(
     ) {
         let mut seen: HashMap<(String, &'static str), usize> = HashMap::new();
         for (i, raw) in params.iter().enumerate() {
-            let r = resolve_parameter(ctx.spec, raw);
+            let r = resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw);
             match r {
                 ResolvedParam::Item(p) => {
-                    let (name, loc) = parameter_identity(p);
-                    let key = (name.to_owned(), loc);
+                    let (name, loc) = parameter_identity(&p);
+                    let name = name.to_owned();
+                    let key = (name.clone(), loc);
                     *seen.entry(key.clone()).or_insert(0) += 1;
                     if seen[&key] == 2 {
                         ctx.error(
@@ -186,9 +199,11 @@ pub fn validate_operation_parameters(
     let mut merged: HashMap<(String, &'static str), Kind> = HashMap::new();
     for params in [path_item_params, op_params].into_iter().flatten() {
         for raw in params {
-            if let ResolvedParam::Item(p) = resolve_parameter(ctx.spec, raw) {
-                let (name, loc) = parameter_identity(p);
-                merged.insert((name.to_owned(), loc), kind_of(p));
+            if let ResolvedParam::Item(p) =
+                resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw)
+            {
+                let (name, loc) = parameter_identity(&p);
+                merged.insert((name.to_owned(), loc), kind_of(&p));
             }
         }
     }
@@ -916,5 +931,57 @@ mod tests {
         req.insert("ghost".to_owned(), vec![]);
         // Must not panic; the unresolvable ref is silently skipped.
         validate_security_requirements(&mut ctx, "#.security", &[req]);
+    }
+
+    #[test]
+    fn operation_parameters_resolve_external_refs_via_loader() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/params.json",
+                serde_json::json!({
+                    "IdParam": {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" }
+                    }
+                }),
+            )
+            .unwrap();
+
+        let spec = Spec::default();
+        let params = vec![RefOr::new_ref("https://example.test/params.json#/IdParam")];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&params),
+        );
+        assert!(
+            ctx.errors.is_empty(),
+            "external path param resolved via loader must satisfy {{id}}: {:?}",
+            ctx.errors,
+        );
+
+        let dup_params = vec![
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+        ];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&dup_params),
+        );
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("duplicate parameter")),
+            "duplicate external param must error: {:?}",
+            ctx.errors,
+        );
     }
 }

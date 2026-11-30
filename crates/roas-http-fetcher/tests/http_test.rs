@@ -18,6 +18,7 @@ struct TestResponse {
     content_type: Option<&'static str>,
     location: Option<&'static str>,
     omit_content_length: bool,
+    declared_content_length: Option<usize>,
     body: Vec<u8>,
 }
 
@@ -29,12 +30,18 @@ impl TestResponse {
             content_type: None,
             location: None,
             omit_content_length: false,
+            declared_content_length: None,
             body,
         }
     }
 
     fn without_content_length(mut self) -> Self {
         self.omit_content_length = true;
+        self
+    }
+
+    fn with_declared_content_length(mut self, len: usize) -> Self {
+        self.declared_content_length = Some(len);
         self
     }
 
@@ -126,7 +133,8 @@ fn write_response(mut stream: TcpStream, resp: TestResponse) {
         reason = resp.reason,
     );
     if !resp.omit_content_length {
-        header.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+        let len = resp.declared_content_length.unwrap_or(resp.body.len());
+        header.push_str(&format!("Content-Length: {len}\r\n"));
     }
     if let Some(ct) = resp.content_type {
         header.push_str(&format!("Content-Type: {ct}\r\n"));
@@ -155,6 +163,7 @@ fn redirect_response(request: &str) -> TestResponse {
             content_type: None,
             location: Some("/nested/document.json"),
             omit_content_length: false,
+            declared_content_length: None,
             body: Vec::new(),
         }
     } else {
@@ -231,6 +240,7 @@ fn yaml_blob_server(content_type: Option<&'static str>) -> TestServer {
                 content_type: None,
                 location: Some("/blob"),
                 omit_content_length: false,
+                declared_content_length: None,
                 body: Vec::new(),
             }
         } else {
@@ -298,6 +308,7 @@ fn http_fetcher_surfaces_non_2xx_as_loader_error_fetch_with_status() {
         content_type: None,
         location: None,
         omit_content_length: false,
+        declared_content_length: None,
         body: b"missing".to_vec(),
     });
     let mut fetcher = HttpFetcher::new();
@@ -439,6 +450,7 @@ async fn async_http_fetcher_surfaces_non_2xx_as_loader_error_fetch_with_status()
         content_type: None,
         location: None,
         omit_content_length: false,
+        declared_content_length: None,
         body: b"missing".to_vec(),
     });
     let mut fetcher = AsyncHttpFetcher::new();
@@ -546,6 +558,7 @@ fn text_response(request: &str) -> TestResponse {
             content_type: None,
             location: None,
             omit_content_length: false,
+            declared_content_length: None,
             body: Vec::new(),
         }
     } else if request.starts_with("GET /broken ") {
@@ -711,6 +724,7 @@ fn http_fetcher_rejects_non_http_redirect_and_excessive_redirect_loops() {
                 content_type: None,
                 location: Some("file:///etc/passwd"),
                 omit_content_length: false,
+                declared_content_length: None,
                 body: Vec::new(),
             }
         } else {
@@ -720,6 +734,7 @@ fn http_fetcher_rejects_non_http_redirect_and_excessive_redirect_loops() {
                 content_type: None,
                 location: Some("/loop"),
                 omit_content_length: false,
+                declared_content_length: None,
                 body: Vec::new(),
             }
         }
@@ -760,4 +775,325 @@ async fn async_http_fetcher_parses_yaml_served_as_text_plain_with_yaml_extension
         .await
         .expect("fetch ok");
     assert_eq!(value, serde_json::json!({ "title": "Petstore" }));
+}
+
+#[test]
+fn http_fetcher_surfaces_truncated_body_as_body_io() {
+    let server = TestServer::start(|_req| {
+        TestResponse::ok_body(b"{\"partial\":".to_vec()).with_declared_content_length(100)
+    });
+    let url = server.url("truncated.json");
+    let err = HttpFetcher::new()
+        .fetch(&url)
+        .expect_err("truncated body must fail");
+    match err {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, url.as_str());
+            let http = source
+                .downcast_ref::<HttpFetchError>()
+                .expect("source must be HttpFetchError");
+            assert!(
+                matches!(http, HttpFetchError::BodyIo { .. }),
+                "expected BodyIo, got {http:?}"
+            );
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn async_http_fetcher_surfaces_truncated_body_as_body_error() {
+    let server = TestServer::start(|_req| {
+        TestResponse::ok_body(b"{\"partial\":".to_vec()).with_declared_content_length(100)
+    });
+    let url = server.url("truncated.json");
+    let err = AsyncHttpFetcher::new()
+        .fetch(&url)
+        .await
+        .expect_err("truncated body must fail");
+    match err {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, url.as_str());
+            let http = source
+                .downcast_ref::<HttpFetchError>()
+                .expect("source must be HttpFetchError");
+            assert!(
+                matches!(http, HttpFetchError::Body { .. }),
+                "expected Body, got {http:?}"
+            );
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+}
+
+struct DelayedServer {
+    base: Url,
+    release: Sender<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DelayedServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let base = Url::parse(&format!("http://{addr}/")).expect("parse base url");
+        let (release_tx, release_rx) = channel::<()>();
+        let join = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = read_request_line(&stream);
+                // Hold the socket open until the test drops the server (or 5s fallback).
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        });
+        Self {
+            base,
+            release: release_tx,
+            join: Some(join),
+        }
+    }
+
+    fn url(&self, path: &str) -> Url {
+        self.base.join(path).expect("join path")
+    }
+}
+
+impl Drop for DelayedServer {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn http_fetcher_surfaces_client_timeout_as_request_error() {
+    let server = DelayedServer::start();
+    let client = roas_http_fetcher::reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(50))
+        .build()
+        .expect("build client");
+    let url = server.url("slow.json");
+    let err = HttpFetcher::with_client(client)
+        .fetch(&url)
+        .expect_err("timeout must error");
+    match err {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, url.as_str());
+            let http = source
+                .downcast_ref::<HttpFetchError>()
+                .expect("source must be HttpFetchError");
+            assert!(
+                matches!(http, HttpFetchError::Request { source } if source.is_timeout()),
+                "expected timeout Request error, got {http:?}"
+            );
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn async_http_fetcher_surfaces_client_timeout_as_request_error() {
+    let server = DelayedServer::start();
+    let client = roas_http_fetcher::reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(50))
+        .build()
+        .expect("build client");
+    let url = server.url("slow.json");
+    let err = AsyncHttpFetcher::with_client(client)
+        .fetch(&url)
+        .await
+        .expect_err("timeout must error");
+    match err {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, url.as_str());
+            let http = source
+                .downcast_ref::<HttpFetchError>()
+                .expect("source must be HttpFetchError");
+            assert!(
+                matches!(http, HttpFetchError::Request { source } if source.is_timeout()),
+                "expected timeout Request error, got {http:?}"
+            );
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn http_fetcher_fetch_document_text_parses_yaml() {
+    let body = "title: caf\u{e9}\ncount: 2\n";
+    let bytes = body.as_bytes().to_vec();
+    let server = TestServer::start(move |_req| {
+        TestResponse::ok_body(bytes.clone()).with_content_type("application/yaml")
+    });
+    let url = server.url("doc.yaml");
+    let (loaded, text) = HttpFetcher::new()
+        .fetch_document_text(&url)
+        .expect("fetch YAML document text ok");
+    assert_eq!(loaded.retrieval_uri, url);
+    assert_eq!(
+        loaded.document,
+        serde_json::json!({ "title": "caf\u{e9}", "count": 2 })
+    );
+    assert_eq!(text, body);
+}
+
+#[cfg(feature = "yaml")]
+#[tokio::test]
+async fn async_http_fetcher_fetch_document_text_parses_yaml() {
+    let body = "title: caf\u{e9}\ncount: 2\n";
+    let bytes = body.as_bytes().to_vec();
+    let server = TestServer::start(move |_req| {
+        TestResponse::ok_body(bytes.clone()).with_content_type("application/yaml")
+    });
+    let url = server.url("doc.yaml");
+    let (loaded, text) = AsyncHttpFetcher::new()
+        .fetch_document_text(&url)
+        .await
+        .expect("fetch YAML document text ok");
+    assert_eq!(loaded.retrieval_uri, url);
+    assert_eq!(
+        loaded.document,
+        serde_json::json!({ "title": "caf\u{e9}", "count": 2 })
+    );
+    assert_eq!(text, body);
+}
+
+#[cfg(feature = "yaml")]
+#[tokio::test]
+async fn async_redirected_yaml_uses_the_final_extension_when_content_type_is_absent() {
+    let server = TestServer::start(|request| {
+        if request.starts_with("GET /start ") {
+            TestResponse {
+                location: Some("/document.yaml"),
+                ..redirect_response(request)
+            }
+        } else {
+            TestResponse::ok_body(b"name: final\n".to_vec())
+        }
+    });
+    let loaded = AsyncHttpFetcher::new()
+        .fetch_document(&server.url("start"))
+        .await
+        .unwrap();
+    assert_eq!(loaded.document, serde_json::json!({"name": "final"}));
+    assert_eq!(loaded.retrieval_uri, server.url("document.yaml"));
+}
+
+fn redirect_to(location: &'static str) -> TestResponse {
+    TestResponse {
+        status: 302,
+        reason: "Found",
+        content_type: None,
+        location: Some(location),
+        omit_content_length: false,
+        declared_content_length: None,
+        body: Vec::new(),
+    }
+}
+
+fn redirect_error_server() -> TestServer {
+    TestServer::start(|request| {
+        if request.starts_with("GET /to-404 ") {
+            redirect_to("/missing.json")
+        } else if request.starts_with("GET /missing.json ") {
+            TestResponse {
+                status: 404,
+                reason: "Not Found",
+                content_type: None,
+                location: None,
+                omit_content_length: false,
+                declared_content_length: None,
+                body: b"gone".to_vec(),
+            }
+        } else if request.starts_with("GET /to-big ") {
+            redirect_to("/big.json")
+        } else if request.starts_with("GET /big.json ") {
+            TestResponse::ok_body(br#"{"payload":"oversized-response"}"#.to_vec())
+        } else if request.starts_with("GET /to-truncated ") {
+            redirect_to("/truncated.json")
+        } else {
+            TestResponse::ok_body(b"{\"partial\":".to_vec()).with_declared_content_length(100)
+        }
+    })
+}
+
+#[test]
+fn http_fetcher_reports_final_redirect_uri_on_status_and_body_errors() {
+    let server = redirect_error_server();
+    let mut fetcher = HttpFetcher::new().with_max_body_bytes(16);
+
+    match fetcher.fetch(&server.url("to-404")).unwrap_err() {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("missing.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(
+                http,
+                HttpFetchError::Status { status } if status.as_u16() == 404
+            ));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+
+    match fetcher.fetch(&server.url("to-big")).unwrap_err() {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("big.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(http, HttpFetchError::BodyTooLarge { limit: 16 }));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+
+    let mut unbounded = HttpFetcher::new();
+    match unbounded.fetch(&server.url("to-truncated")).unwrap_err() {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("truncated.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(http, HttpFetchError::BodyIo { .. }));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn async_http_fetcher_reports_final_redirect_uri_on_status_and_body_errors() {
+    let server = redirect_error_server();
+    let mut fetcher = AsyncHttpFetcher::new().with_max_body_bytes(16);
+
+    match fetcher.fetch(&server.url("to-404")).await.unwrap_err() {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("missing.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(
+                http,
+                HttpFetchError::Status { status } if status.as_u16() == 404
+            ));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+
+    match fetcher.fetch(&server.url("to-big")).await.unwrap_err() {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("big.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(http, HttpFetchError::BodyTooLarge { limit: 16 }));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
+
+    let mut unbounded = AsyncHttpFetcher::new();
+    match unbounded
+        .fetch(&server.url("to-truncated"))
+        .await
+        .unwrap_err()
+    {
+        LoaderError::Fetch { uri, source } => {
+            assert_eq!(uri, server.url("truncated.json").as_str());
+            let http = source.downcast_ref::<HttpFetchError>().unwrap();
+            assert!(matches!(http, HttpFetchError::Body { .. }));
+        }
+        other => panic!("expected LoaderError::Fetch, got {other:?}"),
+    }
 }

@@ -5,7 +5,9 @@
 use crate::common::helpers::{
     validate_not_visited, validate_required_string, validate_unknown_fields,
 };
-use crate::common::reference::{RefOr, ResolveReference, resolve_in_map, resolved_in_map};
+use crate::common::reference::{
+    RefOr, ResolveReference, decode_pointer_key, resolve_in_map, resolved_in_map,
+};
 use crate::common::schema_pointer::{Hop, follow_schema};
 use crate::loader::Loader;
 use crate::v3_1::callback::Callback;
@@ -845,12 +847,12 @@ impl ResolveReference<Callback> for Spec {
 impl ResolveReference<PathItem> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&PathItem> {
         // `path_items` holds bare `PathItem` (not `RefOr<PathItem>`), so we
-        // can't use `resolve_in_map` here; do a direct prefix-stripped lookup.
-        let key = reference.strip_prefix("#/components/pathItems/")?;
+        // can't use `resolve_in_map` here; decode the RFC 6901 pointer key.
+        let key = decode_pointer_key(reference, "#/components/pathItems/")?;
         self.components
             .as_ref()
             .and_then(|c| c.path_items.as_ref())
-            .and_then(|m| m.get(key))
+            .and_then(|m| m.get(&key))
     }
 }
 
@@ -894,8 +896,14 @@ impl ResolveReference<SecurityScheme> for Spec {
 
 impl ResolveReference<Tag> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&Tag> {
-        let key = reference.strip_prefix("#/tags/")?;
-        self.tags.as_ref()?.iter().find(|x| x.name == key)
+        let tags = self.tags.as_ref()?;
+        if let Some(key) = decode_pointer_key(reference, "#/tags/")
+            && let Some(tag) = tags.iter().find(|x| x.name == key)
+        {
+            return Some(tag);
+        }
+        let raw = reference.strip_prefix("#/tags/")?;
+        tags.iter().find(|x| x.name == raw)
     }
 }
 
@@ -2899,6 +2907,64 @@ mod tests {
         // The components.callbacks walk then tries to insert the same pointer
         // again → returns false → line 925 is exercised.
         let _ = spec.validate(Options::new(), None);
+    }
+
+    #[test]
+    fn percent_encoded_and_escaped_component_refs_resolve() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.1.2",
+            "info": { "title": "T", "version": "1" },
+            "tags": [{ "name": "pets/dogs 1" }],
+            "components": {
+                "parameters": {
+                    "my param/1~x": {
+                        "name": "q",
+                        "in": "query",
+                        "schema": { "type": "string" }
+                    }
+                },
+                "responses": {
+                    "resp 200~ok": { "description": "ok" }
+                },
+                "pathItems": {
+                    "items/a~b 1": {
+                        "summary": "escaped path item"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(
+            <Spec as ResolveReference<Parameter>>::resolve_reference(
+                &spec,
+                "#/components/parameters/my%20param~11~0x"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Response>>::resolve_reference(
+                &spec,
+                "#/components/responses/resp%20200~0ok"
+            )
+            .is_some()
+        );
+        assert_eq!(
+            <Spec as ResolveReference<PathItem>>::resolve_reference(
+                &spec,
+                "#/components/pathItems/items~1a~0b%201"
+            )
+            .and_then(|pi| pi.summary.as_deref()),
+            Some("escaped path item")
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets~1dogs%201")
+                .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets/dogs 1")
+                .is_some()
+        );
     }
 }
 

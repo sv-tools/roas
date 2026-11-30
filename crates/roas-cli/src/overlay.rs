@@ -336,9 +336,11 @@ fn run_overlay_apply(args: OverlayApplyArgs) -> Result<()> {
 /// The URIs that identify the spec an overlay is applied to, for
 /// matching an Overlay 1.2 `extends`: its own `$self`, resolved against
 /// where it was read from, and that retrieval URI. A spec piped on stdin
-/// has no retrieval URI, so only an absolute `$self` identifies it. A
-/// file is named both as given and with its links resolved, so an
-/// `extends` naming a link to it matches as well as one naming its target.
+/// or read from a non-regular file (such as a process-substitution FIFO
+/// `/dev/fd/N`) has no retrieval URI, so only an absolute `$self`
+/// identifies it. A regular file is named both as given and with its
+/// links resolved, so an `extends` naming a link to it matches as well
+/// as one naming its target.
 pub(crate) struct TargetDocument {
     uris: Vec<Url>,
 }
@@ -347,8 +349,8 @@ impl TargetDocument {
     pub(crate) fn new(source: &InputSource, spec: &Value) -> Self {
         let self_uri = spec.get("$self").and_then(Value::as_str);
         let retrievals = match source {
-            InputSource::File(path) => file_urls(path),
-            InputSource::Stdin => Vec::new(),
+            InputSource::File(path) if crate::generate::is_regular_file(path) => file_urls(path),
+            InputSource::File(_) | InputSource::Stdin => Vec::new(),
         };
         let mut uris = Vec::new();
         if retrievals.is_empty() {
@@ -821,6 +823,29 @@ mod tests {
         v1_1["overlay"] = json!("1.1.0");
         let detected = detect_or_use_overlay(None, v1_1).unwrap();
         assert_eq!(target.mismatch(&detected, &overlay.0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_file_paths_are_treated_like_stdin_for_extends() {
+        let overlay = TempFile::write("o.json", &json!({}));
+        let other = detect_or_use_overlay(None, extending("other.yaml")).unwrap();
+        let matching =
+            detect_or_use_overlay(None, extending("https://example.com/api/openapi.yaml")).unwrap();
+
+        for path in ["/dev/null", "/dev/fd/63"] {
+            let source = InputSource::File(PathBuf::from(path));
+            // Without `$self`, non-regular files have no retrieval URI (no bogus `file:///dev/...`).
+            let anonymous = TargetDocument::new(&source, &json!({}));
+            assert!(anonymous.uris.is_empty(), "{path}: {:?}", anonymous.uris);
+            assert_eq!(anonymous.mismatch(&other, &overlay.0), None);
+
+            // With an absolute `$self`, `$self` alone identifies the spec.
+            let spec = json!({"$self": "https://example.com/api/openapi.yaml"});
+            let identified = TargetDocument::new(&source, &spec);
+            assert_eq!(identified.mismatch(&matching, &overlay.0), None);
+            assert!(identified.mismatch(&other, &overlay.0).is_some());
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -59,6 +60,13 @@ pub struct Substitution {
     pub go: Option<TypeSpelling>,
 }
 
+impl Substitution {
+    fn merge(&mut self, over: Substitution) {
+        self.rust = over.rust.or(self.rust.take());
+        self.go = over.go.or(self.go.take());
+    }
+}
+
 /// Per-field settings, addressed by the property name as written in
 /// the description.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -71,6 +79,14 @@ pub struct FieldConfig {
     pub go_tags: BTreeMap<String, String>,
     /// The generated name, when the derived one is not wanted.
     pub rename: Option<String>,
+}
+
+impl FieldConfig {
+    fn merge(&mut self, over: FieldConfig) {
+        self.attrs.extend(over.attrs);
+        self.go_tags.extend(over.go_tags);
+        self.rename = over.rename.or(self.rename.take());
+    }
 }
 
 /// Per-type settings, addressed by the component name as written in
@@ -86,6 +102,22 @@ pub struct TypeConfig {
     /// Opt this type out of generated validation, once validation is on.
     pub validation: Option<bool>,
     pub fields: BTreeMap<String, FieldConfig>,
+}
+
+impl TypeConfig {
+    fn merge(&mut self, over: TypeConfig) {
+        self.attrs.extend(over.attrs);
+        self.rename = over.rename.or(self.rename.take());
+        self.validation = over.validation.or(self.validation.take());
+        for (name, field) in over.fields {
+            match self.fields.entry(name) {
+                Entry::Occupied(mut entry) => entry.get_mut().merge(field),
+                Entry::Vacant(entry) => {
+                    entry.insert(field);
+                }
+            }
+        }
+    }
 }
 
 /// Rust settings as a file may state them.
@@ -191,8 +223,22 @@ impl ConfigFile {
         self.rust.derives.extend(over.rust.derives);
         self.go.package = over.go.package.or(self.go.package);
         self.go.file = over.go.file.or(self.go.file);
-        self.substitutions.extend(over.substitutions);
-        self.types.extend(over.types);
+        for (name, substitution) in over.substitutions {
+            match self.substitutions.entry(name) {
+                Entry::Occupied(mut entry) => entry.get_mut().merge(substitution),
+                Entry::Vacant(entry) => {
+                    entry.insert(substitution);
+                }
+            }
+        }
+        for (name, ty) in over.types {
+            match self.types.entry(name) {
+                Entry::Occupied(mut entry) => entry.get_mut().merge(ty),
+                Entry::Vacant(entry) => {
+                    entry.insert(ty);
+                }
+            }
+        }
         self
     }
 
@@ -494,6 +540,121 @@ mod tests {
         assert_eq!(merged.extra_imports, vec!["a".to_owned(), "b".to_owned()]);
         assert_eq!(merged.rust.derives, vec!["Eq".to_owned()]);
         assert_eq!(merged.types.len(), 2);
+    }
+
+    #[test]
+    fn merge_combines_types_and_fields_field_by_field() {
+        let base = ConfigFile::from_toml(
+            r#"
+[types.Pet]
+attrs = ['#[derive(Hash)]']
+rename = "Animal"
+validation = false
+
+[types.Pet.fields.tag]
+attrs = ['#[serde(default)]']
+go_tags = { db = "tag_col", validate = "required" }
+rename = "label"
+
+[types.Pet.fields.id]
+rename = "pet_id"
+"#,
+            Path::new("/"),
+        )
+        .unwrap();
+        let over = ConfigFile::from_toml(
+            r#"
+[types.Pet]
+attrs = ['#[allow(dead_code)]']
+validation = true
+
+[types.Pet.fields.tag]
+attrs = ['#[serde(skip_serializing_if = "Option::is_none")]']
+go_tags = { validate = "omitempty", yaml = "tag" }
+
+[types.Pet.fields.name]
+rename = "display_name"
+"#,
+            Path::new("/"),
+        )
+        .unwrap();
+        let merged = base.merge(over);
+        let pet = &merged.types["Pet"];
+        assert_eq!(
+            pet.attrs,
+            vec![
+                "#[derive(Hash)]".to_owned(),
+                "#[allow(dead_code)]".to_owned(),
+            ]
+        );
+        // Unset in overlay -> kept from base.
+        assert_eq!(pet.rename.as_deref(), Some("Animal"));
+        // Set in overlay -> overrides base.
+        assert_eq!(pet.validation, Some(true));
+        // Untouched field from base is preserved.
+        assert_eq!(pet.fields["id"].rename.as_deref(), Some("pet_id"));
+        // New field from overlay is inserted.
+        assert_eq!(pet.fields["name"].rename.as_deref(), Some("display_name"));
+        // Overlapping field is merged field-by-field.
+        let tag = &pet.fields["tag"];
+        assert_eq!(
+            tag.attrs,
+            vec![
+                "#[serde(default)]".to_owned(),
+                "#[serde(skip_serializing_if = \"Option::is_none\")]".to_owned(),
+            ]
+        );
+        assert_eq!(tag.rename.as_deref(), Some("label"));
+        assert_eq!(tag.go_tags["db"], "tag_col");
+        assert_eq!(tag.go_tags["validate"], "omitempty");
+        assert_eq!(tag.go_tags["yaml"], "tag");
+    }
+
+    #[test]
+    fn merge_combines_substitutions_per_target() {
+        let base = ConfigFile::from_toml(
+            r#"
+[substitutions.uuid]
+rust = { name = "uuid::Uuid", import = "uuid" }
+
+[substitutions.date-time]
+rust = { name = "chrono::DateTime<chrono::Utc>", import = "chrono" }
+go = { name = "time.Time", import = "time" }
+"#,
+            Path::new("/"),
+        )
+        .unwrap();
+        let over = ConfigFile::from_toml(
+            r#"
+[substitutions.uuid]
+go = { name = "uuid.UUID", import = "github.com/google/uuid" }
+
+[substitutions.date-time]
+rust = { name = "time::OffsetDateTime", import = "time" }
+
+[substitutions.Money]
+rust = { name = "my::Money" }
+"#,
+            Path::new("/"),
+        )
+        .unwrap();
+        let merged = base.merge(over);
+        let uuid = &merged.substitutions["uuid"];
+        assert_eq!(uuid.rust.as_ref().unwrap().name, "uuid::Uuid");
+        assert_eq!(uuid.rust.as_ref().unwrap().import.as_deref(), Some("uuid"));
+        assert_eq!(uuid.go.as_ref().unwrap().name, "uuid.UUID");
+        assert_eq!(
+            uuid.go.as_ref().unwrap().import.as_deref(),
+            Some("github.com/google/uuid")
+        );
+
+        let dt = &merged.substitutions["date-time"];
+        assert_eq!(dt.rust.as_ref().unwrap().name, "time::OffsetDateTime");
+        assert_eq!(dt.go.as_ref().unwrap().name, "time.Time");
+
+        let money = &merged.substitutions["Money"];
+        assert_eq!(money.rust.as_ref().unwrap().name, "my::Money");
+        assert!(money.go.is_none());
     }
 
     #[test]

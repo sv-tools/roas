@@ -1,7 +1,7 @@
 //! Path Items
 
 use crate::common::helpers::validate_unknown_fields;
-use crate::common::reference::RefOr;
+use crate::common::reference::{RefOr, decode_pointer_key, is_internal_pointer};
 use crate::v3_1::operation::Operation;
 use crate::v3_1::parameter::Parameter;
 use crate::v3_1::server::Server;
@@ -239,7 +239,7 @@ impl ValidateWithContext<Spec> for PathItem {
         if let Some(r) = &self.reference {
             if r.is_empty() {
                 ctx.error(path.clone(), ".$ref: must not be empty");
-            } else if r.starts_with("#/") {
+            } else if is_internal_pointer(r) {
                 if internal_path_item_ref_target_exists(ctx.spec, r) {
                     // Mark the target as visited so unused-component
                     // detection (e.g. `components.pathItems[X]` reached
@@ -258,11 +258,22 @@ impl ValidateWithContext<Spec> for PathItem {
                         format_args!(".$ref: target `{r}` is not declared in this document"),
                     );
                 }
-            } else if !ctx.is_option(Options::IgnoreExternalReferences) {
-                ctx.error(
-                    path.clone(),
-                    format_args!(".$ref: external reference `{r}` is not supported"),
-                );
+            } else if !ctx.is_option(Options::IgnoreExternalReferences) && ctx.visit(r.clone()) {
+                let resolved = ctx
+                    .loader
+                    .as_deref_mut()
+                    .map(|l| l.resolve_reference_as::<PathItem>(r));
+                match resolved {
+                    Some(Ok(d)) => d.validate_with_context(ctx, r.clone()),
+                    Some(Err(source)) => ctx.error(
+                        path.clone(),
+                        format_args!(".$ref: failed to resolve external reference `{r}`: {source}"),
+                    ),
+                    None => ctx.error(
+                        path.clone(),
+                        format_args!(".$ref: external reference `{r}` is not supported"),
+                    ),
+                }
             }
         }
 
@@ -286,10 +297,20 @@ impl ValidateWithContext<Spec> for PathItem {
     }
 }
 
-/// Decode one JSON Pointer reference token (RFC 6901): `~1` → `/`,
-/// `~0` → `~`. Order matters so `~01` round-trips to `~1`.
-fn unescape_pointer_token(token: &str) -> String {
-    token.replace("~1", "/").replace("~0", "~")
+/// Decode two RFC 6901 JSON Pointer reference tokens following
+/// `#/components/callbacks/` (with URI fragment percent-decoding).
+fn decode_callback_pair(reference: &str) -> Option<(String, String)> {
+    let after = reference.strip_prefix("#/components/callbacks/")?;
+    let decoded = crate::loader::decode_fragment(&format!("/{after}")).ok()?;
+    let mut split = decoded[1..].splitn(2, '/');
+    let (cb_token, expr_token) = (split.next()?, split.next()?);
+    if expr_token.contains('/') {
+        return None;
+    }
+    Some((
+        cb_token.replace("~1", "/").replace("~0", "~"),
+        expr_token.replace("~1", "/").replace("~0", "~"),
+    ))
 }
 
 /// If `reference` resolves to a `PathItem` housed under a Components
@@ -298,11 +319,10 @@ fn unescape_pointer_token(token: &str) -> String {
 /// reference (`#/components/pathItems/<name>` or
 /// `#/components/callbacks/<name>`) that the unused-check keys off.
 fn component_container_visit(reference: &str) -> Option<String> {
-    if reference.starts_with("#/components/pathItems/") {
-        Some(reference.to_owned())
-    } else if let Some(after) = reference.strip_prefix("#/components/callbacks/") {
-        let cb_token = after.split_once('/').map(|(c, _)| c).unwrap_or(after);
-        Some(format!("#/components/callbacks/{cb_token}"))
+    if let Some(key) = decode_pointer_key(reference, "#/components/pathItems/") {
+        Some(format!("#/components/pathItems/{key}"))
+    } else if let Some((cb_name, _)) = decode_callback_pair(reference) {
+        Some(format!("#/components/callbacks/{cb_name}"))
     } else {
         None
     }
@@ -315,42 +335,20 @@ fn component_container_visit(reference: &str) -> Option<String> {
 /// `#/components/callbacks/<name>/<expression>` (each Callback's `paths`
 /// map values are PathItem objects too).
 fn internal_path_item_ref_target_exists(spec: &Spec, reference: &str) -> bool {
-    let one_token = |after: &str| -> Option<String> {
-        if after.contains('/') {
-            None
-        } else {
-            Some(unescape_pointer_token(after))
-        }
-    };
-    if let Some(after) = reference.strip_prefix("#/paths/") {
-        one_token(after).is_some_and(|k| {
-            spec.paths
-                .as_ref()
-                .is_some_and(|p| p.paths.contains_key(&k))
-        })
-    } else if let Some(after) = reference.strip_prefix("#/webhooks/") {
-        one_token(after).is_some_and(|k| {
-            spec.webhooks
-                .as_ref()
-                .is_some_and(|w| w.paths.contains_key(&k))
-        })
-    } else if let Some(after) = reference.strip_prefix("#/components/pathItems/") {
-        one_token(after).is_some_and(|k| {
-            spec.components
-                .as_ref()
-                .and_then(|c| c.path_items.as_ref())
-                .is_some_and(|m| m.contains_key(&k))
-        })
-    } else if let Some(after) = reference.strip_prefix("#/components/callbacks/") {
-        let mut split = after.splitn(2, '/');
-        let (Some(cb_token), Some(expr_token)) = (split.next(), split.next()) else {
-            return false;
-        };
-        if expr_token.contains('/') {
-            return false;
-        }
-        let cb_name = unescape_pointer_token(cb_token);
-        let expr = unescape_pointer_token(expr_token);
+    if let Some(k) = decode_pointer_key(reference, "#/paths/") {
+        spec.paths
+            .as_ref()
+            .is_some_and(|p| p.paths.contains_key(&k))
+    } else if let Some(k) = decode_pointer_key(reference, "#/webhooks/") {
+        spec.webhooks
+            .as_ref()
+            .is_some_and(|w| w.paths.contains_key(&k))
+    } else if let Some(k) = decode_pointer_key(reference, "#/components/pathItems/") {
+        spec.components
+            .as_ref()
+            .and_then(|c| c.path_items.as_ref())
+            .is_some_and(|m| m.contains_key(&k))
+    } else if let Some((cb_name, expr)) = decode_callback_pair(reference) {
         spec.components
             .as_ref()
             .and_then(|c| c.callbacks.as_ref())
@@ -1011,6 +1009,115 @@ mod tests {
                 .any(|e| e.contains("not declared in this document")),
             "unknown prefix ref should be dangling: {:?}",
             ctx.errors
+        );
+    }
+
+    #[test]
+    fn internal_ref_supports_percent_encoded_and_escaped_keys() {
+        let comp = crate::v3_1::components::Components {
+            path_items: Some(BTreeMap::from([(
+                "my/path~item 1".to_owned(),
+                PathItem::default(),
+            )])),
+            ..Default::default()
+        };
+        let spec = Spec {
+            components: Some(comp),
+            ..Default::default()
+        };
+        let pi = PathItem {
+            reference: Some("#/components/pathItems/my~1path~0item%201".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new());
+        pi.validate_with_context(&mut ctx, "p".into());
+        assert!(ctx.errors.is_empty(), "unexpected errors: {:?}", ctx.errors);
+        assert!(ctx.is_visited("#/components/pathItems/my/path~item 1"));
+    }
+
+    #[test]
+    fn external_ref_resolves_via_loader_and_handles_failure_and_cycle() {
+        use crate::loader::Loader;
+
+        let spec = Spec::default();
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/paths.json",
+                json!({
+                    "Valid": {
+                        "get": {
+                            "responses": { "200": { "description": "ok" } }
+                        }
+                    },
+                    "Invalid": {
+                        "get": {
+                            "responses": { "200": { "description": "" } }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+        // Success case.
+        let ok_pi = PathItem {
+            reference: Some("https://example.test/paths.json#/Valid".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        ok_pi.validate_with_context(&mut ctx, "#.paths[/ok]".into());
+        assert!(ctx.errors.is_empty(), "unexpected errors: {:?}", ctx.errors);
+
+        // Validation recurses into the resolved PathItem.
+        let bad_body = PathItem {
+            reference: Some("https://example.test/paths.json#/Invalid".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        bad_body.validate_with_context(&mut ctx, "#.paths[/bad]".into());
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("must not be empty")),
+            "expected inner validation error: {:?}",
+            ctx.errors,
+        );
+
+        // Missing pointer surfaces resolve failure.
+        let missing = PathItem {
+            reference: Some("https://example.test/paths.json#/Missing".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        missing.validate_with_context(&mut ctx, "#.paths[/missing]".into());
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("failed to resolve")),
+            "expected failed to resolve error: {:?}",
+            ctx.errors,
+        );
+
+        // Cyclic external PathItem `$ref` terminates cleanly.
+        let mut cycle_loader = Loader::new();
+        cycle_loader
+            .preload_resource(
+                "https://example.test/a.json",
+                json!({ "A": { "$ref": "b.json#/B" } }),
+            )
+            .unwrap();
+        cycle_loader
+            .preload_resource(
+                "https://example.test/b.json",
+                json!({ "B": { "$ref": "a.json#/A" } }),
+            )
+            .unwrap();
+        let cyclic = PathItem {
+            reference: Some("https://example.test/a.json#/A".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut cycle_loader);
+        cyclic.validate_with_context(&mut ctx, "#.paths[/loop]".into());
+        assert!(
+            ctx.errors.is_empty(),
+            "cycle must terminate cleanly without errors: {:?}",
+            ctx.errors,
         );
     }
 }

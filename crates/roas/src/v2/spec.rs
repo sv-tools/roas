@@ -4,8 +4,7 @@ use crate::common::helpers::{
     validate_not_visited, validate_optional_string_matches, validate_unique_by,
     validate_unknown_fields,
 };
-use crate::common::reference::RefOr;
-use crate::common::reference::ResolveReference;
+use crate::common::reference::{RefOr, ResolveReference, decode_pointer_key};
 use crate::common::schema_pointer::{Hop, follow_schema};
 use crate::loader::Loader;
 use crate::v2::external_documentation::ExternalDocumentation;
@@ -407,14 +406,6 @@ fn encode_pointer_key(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-fn decode_pointer_key(reference: &str, prefix: &str) -> Option<String> {
-    let raw = reference.strip_prefix(prefix)?;
-    if raw.contains('/') {
-        return None;
-    }
-    Some(raw.replace("~1", "/").replace("~0", "~"))
-}
-
 impl ResolveReference<ObjectSchema> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&ObjectSchema> {
         let key = decode_pointer_key(reference, "#/definitions/")?;
@@ -564,8 +555,14 @@ impl ResolveReference<SecurityScheme> for Spec {
 
 impl ResolveReference<Tag> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&Tag> {
-        let key = reference.strip_prefix("#/tags/")?;
-        self.tags.iter().flatten().find(|tag| tag.name == key)
+        let tags = self.tags.as_ref()?;
+        if let Some(key) = decode_pointer_key(reference, "#/tags/")
+            && let Some(tag) = tags.iter().find(|tag| tag.name == key)
+        {
+            return Some(tag);
+        }
+        let raw = reference.strip_prefix("#/tags/")?;
+        tags.iter().find(|tag| tag.name == raw)
     }
 }
 
@@ -2030,6 +2027,47 @@ mod tests {
             escaped_spec.validate(Options::new(), None).is_ok(),
             "escaped v2 refs must not trigger false unused errors: {:?}",
             escaped_spec.validate(Options::new(), None)
+        );
+    }
+
+    #[test]
+    fn percent_encoded_and_escaped_refs_resolve_in_v2() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "swagger": "2.0",
+            "info": { "title": "T", "version": "1" },
+            "paths": {},
+            "tags": [{ "name": "pets/dogs 1" }],
+            "parameters": {
+                "my param/1~x": { "name": "q", "in": "query", "type": "string" }
+            },
+            "responses": {
+                "resp 200~ok": { "description": "ok" }
+            }
+        }))
+        .unwrap();
+
+        assert!(
+            <Spec as ResolveReference<Parameter>>::resolve_reference(
+                &spec,
+                "#/parameters/my%20param~11~0x"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Response>>::resolve_reference(
+                &spec,
+                "#/responses/resp%20200~0ok"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets~1dogs%201")
+                .is_some()
+        );
+        // Raw tag name lookup (as used by Operation validation) also resolves.
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets/dogs 1")
+                .is_some()
         );
     }
 }

@@ -177,6 +177,7 @@ pub struct Loader {
     documents: BTreeMap<Url, Arc<LoadedDocument>>,
     origins: BTreeMap<Url, ResourceOrigin>,
     typed_cache: BTreeMap<(String, TypeId), Box<dyn Any>>,
+    base_uri: Option<Url>,
 }
 
 /// Enough information to restore the raw view of an immutable rewritten cache
@@ -196,6 +197,50 @@ impl Loader {
             documents: BTreeMap::new(),
             origins: BTreeMap::new(),
             typed_cache: BTreeMap::new(),
+            base_uri: None,
+        }
+    }
+
+    #[cfg(any(feature = "v3_2", test))]
+    fn resolve_base_uri(&self, raw: &str) -> Option<Url> {
+        if raw.is_empty() || raw.contains('#') {
+            return None;
+        }
+        if let Ok(url) = Url::parse(raw) {
+            return Some(url);
+        }
+        self.base_uri.as_ref()?.join(raw).ok()
+    }
+
+    /// Scope the loader's base URI to `self_uri` (parsed as an absolute URL,
+    /// or resolved against any existing base URI). Returns `Some(previous)`
+    /// when the base URI was updated so the caller can restore it via
+    /// [`Self::restore_base_uri`].
+    #[cfg(any(feature = "v3_2", test))]
+    pub(crate) fn swap_base_uri(&mut self, self_uri: &str) -> Option<Option<Url>> {
+        let next = self.resolve_base_uri(self_uri)?;
+        Some(self.base_uri.replace(next))
+    }
+
+    /// Restore a previous base URI returned by [`Self::swap_base_uri`].
+    #[cfg(any(feature = "v3_2", test))]
+    pub(crate) fn restore_base_uri(&mut self, prev: Option<Option<Url>>) {
+        if let Some(prev) = prev {
+            self.base_uri = prev;
+        }
+    }
+
+    fn parse_reference(&self, reference: &str) -> Result<(Url, String), LoaderError> {
+        parse_reference_with_base(reference, self.base_uri.as_ref())
+    }
+
+    /// Normalise an external `$ref` string against the loader's active base
+    /// URI (if any), matching the key [`Loader`] uses for its cache and
+    /// rewritten nested references.
+    pub(crate) fn canonical_reference(&self, reference: &str) -> String {
+        match self.parse_reference(reference) {
+            Ok((url, fragment)) => cache_ref_key(&url, &fragment),
+            Err(_) => reference.to_owned(),
         }
     }
 
@@ -245,7 +290,7 @@ impl Loader {
         uri: impl AsRef<str>,
         document: Value,
     ) -> Result<Option<Value>, LoaderError> {
-        let (key, _) = parse_reference(uri.as_ref())?;
+        let (key, _) = self.parse_reference(uri.as_ref())?;
         self.documents.remove(&key);
         let previous = self.cache_resource(key.clone(), LoadedDocument::new(document, key));
         if previous.is_some() {
@@ -258,7 +303,7 @@ impl Loader {
     ///
     /// The same resource URI is fetched only once.
     pub fn load_resource(&mut self, uri: &str) -> Result<&Value, LoaderError> {
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         self.load_resource_by_key(key)
     }
 
@@ -282,7 +327,7 @@ impl Loader {
     /// The same resource URI is fetched only once. Async loading uses async
     /// fetchers only.
     pub async fn load_resource_async(&mut self, uri: &str) -> Result<&Value, LoaderError> {
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         self.load_resource_by_key_async(key).await
     }
 
@@ -307,7 +352,7 @@ impl Loader {
     /// separate rewritten projection only when requested. Fetch policies and
     /// longest-prefix selection are unchanged; no fetcher is enabled implicitly.
     pub fn load_document(&mut self, uri: &str) -> Result<&LoadedDocument, LoaderError> {
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         self.restore_document(&key);
         if !self.documents.contains_key(&key) {
             let document = self.fetch_document(&key)?;
@@ -319,7 +364,7 @@ impl Loader {
     /// Async counterpart of [`Self::load_document`], using only async fetchers
     /// on cache misses. Both loading modes share complete-document cache hits.
     pub async fn load_document_async(&mut self, uri: &str) -> Result<&LoadedDocument, LoaderError> {
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         self.restore_document(&key);
         if !self.documents.contains_key(&key) {
             let document = self.fetch_document_async(&key).await?;
@@ -347,7 +392,7 @@ impl Loader {
     /// ```
     pub fn load_document_shared(&mut self, uri: &str) -> Result<Arc<LoadedDocument>, LoaderError> {
         self.load_document(uri)?;
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         Ok(Arc::clone(
             self.documents.get(&key).expect("document was cached"),
         ))
@@ -360,7 +405,7 @@ impl Loader {
         uri: &str,
     ) -> Result<Arc<LoadedDocument>, LoaderError> {
         self.load_document_async(uri).await?;
-        let (key, _) = parse_reference(uri)?;
+        let (key, _) = self.parse_reference(uri)?;
         Ok(Arc::clone(
             self.documents.get(&key).expect("document was cached"),
         ))
@@ -441,7 +486,7 @@ impl Loader {
     /// `file:///tmp/common.json#/Pet`,
     /// `https://example.test/openapi.json#/Pet`).
     pub fn resolve_reference(&mut self, reference: &str) -> Result<&Value, LoaderError> {
-        let (key, fragment) = parse_reference(reference)?;
+        let (key, fragment) = self.parse_reference(reference)?;
         if key.as_str() == "relative:" {
             return Err(LoaderError::MissingBaseUri(reference.to_string()));
         }
@@ -467,7 +512,7 @@ impl Loader {
         &mut self,
         reference: &str,
     ) -> Result<&Value, LoaderError> {
-        let (key, fragment) = parse_reference(reference)?;
+        let (key, fragment) = self.parse_reference(reference)?;
         if key.as_str() == "relative:" {
             return Err(LoaderError::MissingBaseUri(reference.to_string()));
         }
@@ -510,11 +555,11 @@ impl Loader {
     where
         T: 'static + DeserializeOwned,
     {
-        let cache_key = (reference.to_string(), TypeId::of::<T>());
+        let (key, fragment) = self.parse_reference(reference)?;
+        let cache_key = (cache_ref_key(&key, &fragment), TypeId::of::<T>());
         if let Some(cached) = self.typed_cache_get::<T>(&cache_key) {
             return Ok(cached);
         }
-        let (key, _) = parse_reference(reference)?;
         let uri = key.to_string();
         let value = self.resolve_reference(reference)?;
         let parsed: T = serde_json::from_value(value.clone())
@@ -550,11 +595,11 @@ impl Loader {
     where
         T: 'static + DeserializeOwned,
     {
-        let cache_key = (reference.to_string(), TypeId::of::<T>());
+        let (key, fragment) = self.parse_reference(reference)?;
+        let cache_key = (cache_ref_key(&key, &fragment), TypeId::of::<T>());
         if let Some(cached) = self.typed_cache_get::<T>(&cache_key) {
             return Ok(cached);
         }
-        let (key, _) = parse_reference(reference)?;
         let uri = key.to_string();
         let value = self.resolve_reference_async(reference).await?;
         let parsed: T = serde_json::from_value(value.clone())
@@ -708,26 +753,32 @@ fn visit_refs_in(value: &mut Value, ctx: RefWalkCtx, visitor: &mut impl FnMut(&m
     }
 }
 
-/// Normalise an external `$ref` string the same way [`Loader`] keys its
-/// resource cache and rewrites nested references, so equivalent spellings
-/// (`shared.json#/Node` and `relative:shared.json#/Node`, or host-case
-/// differences) produce the same key.
-pub(crate) fn canonical_reference(reference: &str) -> String {
-    match parse_reference(reference) {
-        Ok((mut url, fragment)) => {
-            if !fragment.is_empty() {
-                url.set_fragment(Some(&fragment));
-            }
-            url.into()
-        }
-        Err(_) => reference.to_owned(),
+fn cache_ref_key(url: &Url, fragment: &str) -> String {
+    if fragment.is_empty() {
+        url.to_string()
+    } else {
+        let mut full = url.clone();
+        full.set_fragment(Some(fragment));
+        full.into()
     }
 }
 
-fn parse_reference(reference: &str) -> Result<(Url, String), LoaderError> {
+fn parse_reference_with_base(
+    reference: &str,
+    base: Option<&Url>,
+) -> Result<(Url, String), LoaderError> {
     match Url::parse(reference) {
         Ok(url) => Ok(split_url_fragment(url)),
         Err(url::ParseError::RelativeUrlWithoutBase) => {
+            if let Some(base) = base {
+                return base
+                    .join(reference)
+                    .map_err(|source| LoaderError::InvalidUri {
+                        uri: reference.to_string(),
+                        source,
+                    })
+                    .map(split_url_fragment);
+            }
             let relative = format!("relative:{reference}");
             Url::parse(&relative)
                 .map_err(|source| LoaderError::InvalidUri {
@@ -1084,15 +1135,16 @@ mod tests {
     #[test]
     fn parse_reference_returns_resource_url_and_fragment() {
         let (key, fragment) =
-            parse_reference("https://example.test/document.json#/foo/bar").unwrap();
+            parse_reference_with_base("https://example.test/document.json#/foo/bar", None).unwrap();
         assert_eq!(key.as_str(), "https://example.test/document.json");
         assert_eq!(fragment, "/foo/bar");
 
-        let (key, fragment) = parse_reference("file://content.json#/foo/bar").unwrap();
+        let (key, fragment) =
+            parse_reference_with_base("file://content.json#/foo/bar", None).unwrap();
         assert_eq!(key.as_str(), "file://content.json/");
         assert_eq!(fragment, "/foo/bar");
 
-        let (key, fragment) = parse_reference("content.json#/foo/bar").unwrap();
+        let (key, fragment) = parse_reference_with_base("content.json#/foo/bar", None).unwrap();
         assert_eq!(key.scheme(), "relative");
         assert_eq!(key.as_str(), "relative:content.json");
         assert_eq!(fragment, "/foo/bar");
@@ -1724,6 +1776,63 @@ mod tests {
         assert_eq!(
             doc["components"]["examples"]["inline"]["value"]["$ref"],
             "./literal.json#/Val"
+        );
+    }
+
+    #[test]
+    fn base_uri_scoping_resolves_relative_refs_and_restores_previous() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/v1/schemas/pet.json",
+                serde_json::json!({ "Pet": { "type": "string" } }),
+            )
+            .unwrap();
+        loader
+            .preload_resource(
+                "https://example.test/v1/sub/child.json",
+                serde_json::json!({ "Child": { "type": "integer" } }),
+            )
+            .unwrap();
+
+        // Absolute base URI resolves relative references.
+        let prev = loader.swap_base_uri("https://example.test/v1/openapi.json");
+        assert!(prev.is_some());
+        assert_eq!(
+            loader.canonical_reference("schemas/pet.json#/Pet"),
+            "https://example.test/v1/schemas/pet.json#/Pet",
+        );
+        assert_eq!(
+            loader.resolve_reference("schemas/pet.json#/Pet").unwrap(),
+            &serde_json::json!({ "type": "string" }),
+        );
+
+        // Relative self_uri resolves against the existing base URI.
+        let nested_prev = loader.swap_base_uri("sub/openapi.json");
+        assert!(nested_prev.is_some());
+        assert_eq!(
+            loader.resolve_reference("child.json#/Child").unwrap(),
+            &serde_json::json!({ "type": "integer" }),
+        );
+
+        // Fragment-bearing or empty self_uri is ignored.
+        assert!(loader.swap_base_uri("").is_none());
+        assert!(
+            loader
+                .swap_base_uri("https://example.test/x.json#frag")
+                .is_none()
+        );
+
+        // Restoring unwinds back to the outer base URI, then back to None.
+        loader.restore_base_uri(nested_prev);
+        assert_eq!(
+            loader.canonical_reference("schemas/pet.json#/Pet"),
+            "https://example.test/v1/schemas/pet.json#/Pet",
+        );
+        loader.restore_base_uri(prev);
+        assert_eq!(
+            loader.canonical_reference("schemas/pet.json#/Pet"),
+            "relative:schemas/pet.json#/Pet",
         );
     }
 }

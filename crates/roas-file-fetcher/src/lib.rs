@@ -179,8 +179,7 @@ impl AsyncFileFetcher {
 
 impl ResourceFetcher for FileFetcher {
     fn fetch(&mut self, uri: &Url) -> Result<Value, LoaderError> {
-        let (path, bytes) = read(uri, &self.config)?;
-        parse_body(uri, &path, &bytes)
+        Ok(self.fetch_document_text(uri)?.0.document)
     }
 }
 
@@ -192,7 +191,7 @@ impl AsyncResourceFetcher for AsyncFileFetcher {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let (path, bytes) = read(&uri, &config)?;
-                parse_body(&uri, &path, &bytes)
+                with_text(&uri, &path, bytes).map(|(doc, _)| doc.document)
             })
             .await
             .map_err(|err| LoaderError::ReadFile {
@@ -299,12 +298,11 @@ fn with_text(
     path: &Path,
     bytes: Vec<u8>,
 ) -> Result<(LoadedDocument, String), LoaderError> {
-    let document = parse_body(uri, path, &bytes)?;
-    // Neither parser accepts anything but UTF-8, so this never fails.
     let text = String::from_utf8(bytes).map_err(|error| LoaderError::Parse {
         uri: uri.as_str().to_string(),
         source: <serde_json::Error as serde::de::Error>::custom(error),
     })?;
+    let document = parse_str(uri, path, &text)?;
     Ok((LoadedDocument::new(document, uri.clone()), text))
 }
 
@@ -329,11 +327,11 @@ fn uri_to_path(uri: &Url) -> Result<PathBuf, LoaderError> {
         .map_err(|()| LoaderError::InvalidFileUri(uri.as_str().to_string()))
 }
 
-fn parse_body(uri: &Url, path: &Path, bytes: &[u8]) -> Result<Value, LoaderError> {
+fn parse_str(uri: &Url, path: &Path, text: &str) -> Result<Value, LoaderError> {
     if is_yaml(path) {
-        parse_yaml(uri, bytes)
+        parse_yaml(uri, text)
     } else {
-        serde_json::from_slice(bytes).map_err(|source| LoaderError::Parse {
+        serde_json::from_str(text).map_err(|source| LoaderError::Parse {
             uri: uri.as_str().to_string(),
             source,
         })
@@ -364,8 +362,8 @@ fn is_yaml(path: &Path) -> bool {
 mod yaml_value;
 
 #[cfg(feature = "yaml")]
-fn parse_yaml(uri: &Url, bytes: &[u8]) -> Result<Value, LoaderError> {
-    serde_saphyr::from_slice_with_options::<yaml_value::JsonValue>(bytes, yaml_options())
+fn parse_yaml(uri: &Url, text: &str) -> Result<Value, LoaderError> {
+    serde_saphyr::from_str_with_options::<yaml_value::JsonValue>(text, yaml_options())
         .map(yaml_value::JsonValue::into_inner)
         .map_err(|yaml_err| LoaderError::Parse {
             uri: uri.as_str().to_string(),
@@ -423,7 +421,7 @@ fn yaml_options() -> serde_saphyr::Options {
 
 #[cfg(not(feature = "yaml"))]
 #[allow(dead_code)]
-fn parse_yaml(_uri: &Url, _bytes: &[u8]) -> Result<Value, LoaderError> {
+fn parse_yaml(_uri: &Url, _text: &str) -> Result<Value, LoaderError> {
     unreachable!("parse_yaml is only reached when the `yaml` feature is enabled")
 }
 
@@ -434,7 +432,7 @@ mod yaml_tests {
 
     fn parse(yaml: &str) -> Result<Value, String> {
         let uri = Url::parse("file:///spec.yaml").unwrap();
-        parse_yaml(&uri, yaml.as_bytes()).map_err(|e| match e {
+        parse_yaml(&uri, yaml).map_err(|e| match e {
             LoaderError::Parse { source, .. } => source.to_string(),
             other => panic!("unexpected error: {other}"),
         })
@@ -628,16 +626,6 @@ mod yaml_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    /// Helper: extract `&Path` from `LoaderError::ReadFile` so the error tests
-    /// stay one line each.
-    fn read_file_path(err: &LoaderError) -> Option<&Path> {
-        match err {
-            LoaderError::ReadFile { path, .. } => Some(path.as_path()),
-            _ => None,
-        }
-    }
 
     #[test]
     fn file_fetcher_default_constructs() {
@@ -661,17 +649,14 @@ mod tests {
     }
 
     #[test]
-    fn read_file_path_extracts_path_from_read_file_variant() {
-        let err = LoaderError::ReadFile {
-            path: PathBuf::from("/nope"),
-            source: std::io::Error::other("missing"),
-        };
-        assert_eq!(read_file_path(&err), Some(Path::new("/nope")));
-        let parse_err = LoaderError::Parse {
-            uri: "x".into(),
-            source: serde_json::from_str::<Value>("@").unwrap_err(),
-        };
-        assert_eq!(read_file_path(&parse_err), None);
+    fn with_text_rejects_invalid_utf8_as_parse_error() {
+        let uri = Url::parse("file:///tmp/bad.json").unwrap();
+        let err = with_text(&uri, Path::new("/tmp/bad.json"), vec![0xff, 0xfe])
+            .expect_err("invalid UTF-8 must error");
+        match err {
+            LoaderError::Parse { uri: reported, .. } => assert_eq!(reported, uri.as_str()),
+            other => panic!("expected LoaderError::Parse, got {other:?}"),
+        }
     }
 
     #[test]

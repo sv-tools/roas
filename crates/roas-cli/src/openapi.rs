@@ -1,4 +1,4 @@
-//! `roas openapi` subcommand group — validate, convert and preview
+//! `roas openapi` subcommand group — validate, convert, generate, and preview
 //! OpenAPI descriptions (powered by the `roas` crate).
 //!
 //! One group per specification: this is OpenAPI's, as [`crate::overlay`]

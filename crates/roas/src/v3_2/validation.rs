@@ -18,9 +18,11 @@
 //!   (3.1 added webhooks; previous code only walked paths).
 
 use lazy_regex::regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::common::reference::{RefOr, ResolveReference};
+use crate::common::reference::{RefOr, ResolveReference, decode_pointer_key, is_internal_pointer};
+use crate::loader::Loader;
 use crate::v3_2::parameter::{InCookie, InHeader, InPath, InQuery, Parameter};
 use crate::v3_2::path_item::PathItem;
 use crate::v3_2::security_scheme::SecurityScheme;
@@ -36,20 +38,31 @@ use crate::validation::{Context, PushError};
 /// missing param may legitimately live in the external document we agreed
 /// not to follow.
 enum ResolvedParam<'a> {
-    Item(&'a Parameter),
+    Item(Cow<'a, Parameter>),
     UnresolvedInternal,
     UnresolvedExternal,
 }
 
-fn resolve_parameter<'a>(spec: &'a Spec, p: &'a RefOr<Parameter>) -> ResolvedParam<'a> {
+fn resolve_parameter<'a>(
+    spec: &'a Spec,
+    loader: Option<&mut Loader>,
+    ignore_external: bool,
+    p: &'a RefOr<Parameter>,
+) -> ResolvedParam<'a> {
     match p {
-        RefOr::Item(p) => ResolvedParam::Item(p),
+        RefOr::Item(p) => ResolvedParam::Item(Cow::Borrowed(p)),
         RefOr::Ref(r) => {
-            if r.reference.starts_with("#/") {
+            if is_internal_pointer(&r.reference) {
                 match <Spec as ResolveReference<Parameter>>::resolve_reference(spec, &r.reference) {
-                    Some(p) => ResolvedParam::Item(p),
+                    Some(p) => ResolvedParam::Item(Cow::Borrowed(p)),
                     None => ResolvedParam::UnresolvedInternal,
                 }
+            } else if ignore_external {
+                ResolvedParam::UnresolvedExternal
+            } else if let Some(loader) = loader
+                && let Ok(param) = loader.resolve_reference_as::<Parameter>(&r.reference)
+            {
+                ResolvedParam::Item(Cow::Owned(param))
             } else {
                 ResolvedParam::UnresolvedExternal
             }
@@ -120,11 +133,12 @@ pub fn validate_operation_parameters(
     ) {
         let mut seen: HashMap<(String, &'static str), usize> = HashMap::new();
         for (i, raw) in params.iter().enumerate() {
-            let r = resolve_parameter(ctx.spec, raw);
+            let r = resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw);
             match r {
                 ResolvedParam::Item(p) => {
-                    let (name, loc) = parameter_identity(p);
-                    let key = (name.to_owned(), loc);
+                    let (name, loc) = parameter_identity(&p);
+                    let name = name.to_owned();
+                    let key = (name.clone(), loc);
                     *seen.entry(key.clone()).or_insert(0) += 1;
                     if seen[&key] == 2 {
                         ctx.error(
@@ -181,9 +195,11 @@ pub fn validate_operation_parameters(
     let mut merged: BTreeMap<(String, &'static str), Kind> = BTreeMap::new();
     for params in [path_item_params, op_params].into_iter().flatten() {
         for raw in params {
-            if let ResolvedParam::Item(p) = resolve_parameter(ctx.spec, raw) {
-                let (name, loc) = parameter_identity(p);
-                merged.insert((name.to_owned(), loc), kind_of(p));
+            if let ResolvedParam::Item(p) =
+                resolve_parameter(ctx.spec, ctx.loader.as_deref_mut(), ignore_external, raw)
+            {
+                let (name, loc) = parameter_identity(&p);
+                merged.insert((name.to_owned(), loc), kind_of(&p));
             }
         }
     }
@@ -465,36 +481,21 @@ fn resolve_path_item_chain<'a>(spec: &'a Spec, item: &'a PathItem) -> &'a PathIt
 }
 
 fn find_path_item_by_ref<'a>(spec: &'a Spec, reference: &str) -> Option<&'a PathItem> {
-    let unescape = |s: &str| s.replace("~1", "/").replace("~0", "~");
-    if let Some(after) = reference.strip_prefix("#/paths/") {
-        if after.contains('/') {
-            return None;
-        }
-        spec.paths.as_ref()?.paths.get(&unescape(after))
-    } else if let Some(after) = reference.strip_prefix("#/webhooks/") {
-        if after.contains('/') {
-            return None;
-        }
-        spec.webhooks.as_ref()?.paths.get(&unescape(after))
-    } else if let Some(after) = reference.strip_prefix("#/components/pathItems/") {
-        if after.contains('/') {
-            return None;
-        }
-        spec.components
-            .as_ref()?
-            .path_items
-            .as_ref()?
-            .get(&unescape(after))
+    if let Some(key) = decode_pointer_key(reference, "#/paths/") {
+        spec.paths.as_ref()?.paths.get(&key)
+    } else if let Some(key) = decode_pointer_key(reference, "#/webhooks/") {
+        spec.webhooks.as_ref()?.paths.get(&key)
+    } else if let Some(key) = decode_pointer_key(reference, "#/components/pathItems/") {
+        spec.components.as_ref()?.path_items.as_ref()?.get(&key)
     } else if let Some(after) = reference.strip_prefix("#/components/callbacks/") {
-        let mut split = after.splitn(2, '/');
-        let (Some(cb_token), Some(expr_token)) = (split.next(), split.next()) else {
-            return None;
-        };
+        let decoded = crate::loader::decode_fragment(&format!("/{after}")).ok()?;
+        let mut split = decoded[1..].splitn(2, '/');
+        let (cb_token, expr_token) = (split.next()?, split.next()?);
         if expr_token.contains('/') {
             return None;
         }
-        let cb_name = unescape(cb_token);
-        let expr = unescape(expr_token);
+        let cb_name = cb_token.replace("~1", "/").replace("~0", "~");
+        let expr = expr_token.replace("~1", "/").replace("~0", "~");
         let cb_ref = spec
             .components
             .as_ref()?
@@ -1496,6 +1497,58 @@ mod tests {
             err.mentions_all(&["additionalOperations[COPY]", "{id}"]),
             "missing path param on additionalOperations[COPY] must error: {:?}",
             err.errors
+        );
+    }
+
+    #[test]
+    fn operation_parameters_resolve_external_refs_via_loader() {
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/params.json",
+                serde_json::json!({
+                    "IdParam": {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" }
+                    }
+                }),
+            )
+            .unwrap();
+
+        let spec = Spec::default();
+        let params = vec![RefOr::new_ref("https://example.test/params.json#/IdParam")];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&params),
+        );
+        assert!(
+            ctx.errors.is_empty(),
+            "external path param resolved via loader must satisfy {{id}}: {:?}",
+            ctx.errors,
+        );
+
+        let dup_params = vec![
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+            RefOr::new_ref("https://example.test/params.json#/IdParam"),
+        ];
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        validate_operation_parameters(
+            &mut ctx,
+            "#.paths[/pets/{id}].get",
+            "/pets/{id}",
+            None,
+            Some(&dup_params),
+        );
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("duplicate parameter")),
+            "duplicate external param must error: {:?}",
+            ctx.errors,
         );
     }
 }

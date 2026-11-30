@@ -1541,7 +1541,7 @@ impl<'a> Lowerer<'a> {
                     siblings: None,
                     ..
                 } => {
-                    if !seen.insert(name.clone()) {
+                    if self.config.substitutions.contains_key(name) || !seen.insert(name.clone()) {
                         return None;
                     }
                     current = self.front.components.get(name)?;
@@ -2544,6 +2544,81 @@ mod tests {
         };
         assert!(
             matches!(&s.fields.iter().find(|f| f.raw_name == "when").unwrap().ty, TypeRef::Extern(k) if k == "date-time")
+        );
+    }
+
+    #[test]
+    fn all_of_does_not_flatten_substituted_object_components() {
+        let raw = serde_json::json!({
+            "openapi": "3.2.0",
+            "info": {"title": "t", "version": "1"},
+            "paths": {},
+            "components": {"schemas": {
+                "Money": {
+                    "type": "object",
+                    "properties": {"amount": {"type": "string"}, "currency": {"type": "string"}}
+                },
+                "MoneyAlias": {"$ref": "#/components/schemas/Money"},
+                "Extra": {
+                    "type": "object",
+                    "properties": {"note": {"type": "string"}}
+                },
+                "Direct": {
+                    "allOf": [
+                        {"$ref": "#/components/schemas/Money"},
+                        {"$ref": "#/components/schemas/Extra"}
+                    ]
+                },
+                "Indirect": {
+                    "allOf": [
+                        {"$ref": "#/components/schemas/MoneyAlias"},
+                        {"$ref": "#/components/schemas/Extra"}
+                    ]
+                }
+            }}
+        });
+        let spec: roas::v3_2::spec::Spec = serde_json::from_value(raw.clone()).unwrap();
+        let uri = Url::parse("file:///t.json").unwrap();
+        let front = Translator {
+            uri: &uri,
+            raw: &raw,
+            source_pointer: |p| p.to_owned(),
+            legacy_nullable: false,
+            report_lost: false,
+            v3_0_source: false,
+        }
+        .translate(&spec);
+        let config = ConfigFile::from_toml(
+            "target = \"rust\"\n[substitutions.Money.rust]\nname = \"my::Money\"\n",
+            std::path::Path::new("/"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let ir = lower(&front, &config);
+        assert!(matches!(
+            def(&ir, "/components/schemas/Money").kind,
+            TypeKind::Extern
+        ));
+        let money_id = def(&ir, "/components/schemas/Money").id.clone();
+        let TypeKind::ComposedOpen(direct_branches) = &def(&ir, "/components/schemas/Direct").kind
+        else {
+            panic!("Direct should stay ComposedOpen rather than flattening substituted Money");
+        };
+        assert_eq!(direct_branches.len(), 2);
+        assert!(
+            matches!(&direct_branches[0].ty, TypeRef::Named(id) if id == &money_id),
+            "expected first branch to reference substituted Money, got {:?}",
+            direct_branches[0].ty
+        );
+        let TypeKind::ComposedOpen(indirect_branches) =
+            &def(&ir, "/components/schemas/Indirect").kind
+        else {
+            panic!("Indirect should stay ComposedOpen rather than flattening aliased Money");
+        };
+        assert_eq!(indirect_branches.len(), 2);
+        assert!(
+            matches!(&indirect_branches[0].ty, TypeRef::Named(id) if id.pointer == "/components/schemas/MoneyAlias")
         );
     }
 

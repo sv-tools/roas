@@ -3,8 +3,9 @@
 use crate::common::helpers::{
     validate_not_visited, validate_required_string, validate_unknown_fields,
 };
-use crate::common::reference::ResolveReference;
-use crate::common::reference::{RefOr, resolve_in_map, resolved_in_map};
+use crate::common::reference::{
+    RefOr, ResolveReference, decode_pointer_key, resolve_in_map, resolved_in_map,
+};
 use crate::common::schema_pointer::{Hop, follow_schema};
 use crate::loader::Loader;
 use crate::v3_0::callback::Callback;
@@ -832,8 +833,14 @@ impl ResolveReference<SecurityScheme> for Spec {
 
 impl ResolveReference<Tag> for Spec {
     fn resolve_reference(&self, reference: &str) -> Option<&Tag> {
-        let key = reference.strip_prefix("#/tags/")?;
-        self.tags.as_ref()?.iter().find(|x| x.name == key)
+        let tags = self.tags.as_ref()?;
+        if let Some(key) = decode_pointer_key(reference, "#/tags/")
+            && let Some(tag) = tags.iter().find(|x| x.name == key)
+        {
+            return Some(tag);
+        }
+        let raw = reference.strip_prefix("#/tags/")?;
+        tags.iter().find(|x| x.name == raw)
     }
 }
 
@@ -2147,5 +2154,51 @@ mod tests {
         );
         assert!(!err.mentions("externalDocs.url"));
         assert!(err.mentions("info.license.url"));
+    }
+
+    #[test]
+    fn percent_encoded_and_escaped_component_refs_resolve() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "openapi": "3.0.4",
+            "info": { "title": "T", "version": "1" },
+            "paths": {},
+            "tags": [{ "name": "pets/dogs 1" }],
+            "components": {
+                "parameters": {
+                    "my param/1~x": {
+                        "name": "q",
+                        "in": "query",
+                        "schema": { "type": "string" }
+                    }
+                },
+                "responses": {
+                    "resp 200~ok": { "description": "ok" }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(
+            <Spec as ResolveReference<Parameter>>::resolve_reference(
+                &spec,
+                "#/components/parameters/my%20param~11~0x"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Response>>::resolve_reference(
+                &spec,
+                "#/components/responses/resp%20200~0ok"
+            )
+            .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets~1dogs%201")
+                .is_some()
+        );
+        assert!(
+            <Spec as ResolveReference<Tag>>::resolve_reference(&spec, "#/tags/pets/dogs 1")
+                .is_some()
+        );
     }
 }

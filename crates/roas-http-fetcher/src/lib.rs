@@ -20,6 +20,8 @@
 //! addition to JSON. Format selection sniffs the response `Content-Type`
 //! header first and falls back to the URL path extension (`.yaml` / `.yml`).
 
+pub use reqwest;
+
 use reqwest::Client as AsyncClient;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
@@ -244,8 +246,7 @@ impl ResourceFetcher for Fetcher<Client> {
 
     fn fetch_document(&mut self, uri: &Url) -> Result<LoadedDocument, LoaderError> {
         let (retrieval, content_type, bytes) = get(&self.client, uri, self.max_body_bytes)?;
-        parse_body(uri, &retrieval, content_type.as_deref(), &bytes)
-            .map(|document| LoadedDocument::new(document, retrieval))
+        with_text(uri, retrieval, content_type.as_deref(), bytes).map(|(doc, _)| doc)
     }
 }
 
@@ -259,8 +260,7 @@ impl AsyncResourceFetcher for Fetcher<AsyncClient> {
         let max_body_bytes = self.max_body_bytes;
         Box::pin(async move {
             let (retrieval, content_type, bytes) = get_async(&client, uri, max_body_bytes).await?;
-            parse_body(uri, &retrieval, content_type.as_deref(), &bytes)
-                .map(|document| LoadedDocument::new(document, retrieval))
+            with_text(uri, retrieval, content_type.as_deref(), bytes).map(|(doc, _)| doc)
         })
     }
 }
@@ -275,13 +275,13 @@ fn get(client: &Client, uri: &Url, max_body_bytes: usize) -> Result<Fetched, Loa
         fetch_error(uri.as_str().to_string(), HttpFetchError::Request { source })
     })?;
     let (retrieval, content_type) =
-        accepted(uri, response.status(), response.headers(), response.url())?;
+        accepted(response.status(), response.headers(), response.url())?;
     if response
         .content_length()
         .is_some_and(|len| len > max_body_bytes as u64)
     {
         return Err(fetch_error(
-            uri.as_str().to_string(),
+            retrieval.as_str().to_string(),
             HttpFetchError::BodyTooLarge {
                 limit: max_body_bytes,
             },
@@ -293,11 +293,14 @@ fn get(client: &Client, uri: &Url, max_body_bytes: usize) -> Result<Fetched, Loa
         .take(cap)
         .read_to_end(&mut bytes)
         .map_err(|source| {
-            fetch_error(uri.as_str().to_string(), HttpFetchError::BodyIo { source })
+            fetch_error(
+                retrieval.as_str().to_string(),
+                HttpFetchError::BodyIo { source },
+            )
         })?;
     if bytes.len() > max_body_bytes {
         return Err(fetch_error(
-            uri.as_str().to_string(),
+            retrieval.as_str().to_string(),
             HttpFetchError::BodyTooLarge {
                 limit: max_body_bytes,
             },
@@ -316,31 +319,32 @@ async fn get_async(
         fetch_error(uri.as_str().to_string(), HttpFetchError::Request { source })
     })?;
     let (retrieval, content_type) =
-        accepted(uri, response.status(), response.headers(), response.url())?;
+        accepted(response.status(), response.headers(), response.url())?;
     if response
         .content_length()
         .is_some_and(|len| len > max_body_bytes as u64)
     {
         return Err(fetch_error(
-            uri.as_str().to_string(),
+            retrieval.as_str().to_string(),
             HttpFetchError::BodyTooLarge {
                 limit: max_body_bytes,
             },
         ));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|source| fetch_error(uri.as_str().to_string(), HttpFetchError::Body { source }))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|source| {
+        fetch_error(
+            retrieval.as_str().to_string(),
+            HttpFetchError::Body { source },
+        )
+    })? {
         if bytes
             .len()
             .checked_add(chunk.len())
             .is_none_or(|n| n > max_body_bytes)
         {
             return Err(fetch_error(
-                uri.as_str().to_string(),
+                retrieval.as_str().to_string(),
                 HttpFetchError::BodyTooLarge {
                     limit: max_body_bytes,
                 },
@@ -354,14 +358,13 @@ async fn get_async(
 /// A successful response's final location and `Content-Type`, or the
 /// error for an unsuccessful one.
 fn accepted(
-    uri: &Url,
     status: StatusCode,
     headers: &HeaderMap,
     retrieval: &Url,
 ) -> Result<(Url, Option<String>), LoaderError> {
     if !status.is_success() {
         return Err(fetch_error(
-            uri.as_str().to_string(),
+            retrieval.as_str().to_string(),
             HttpFetchError::Status { status },
         ));
     }
@@ -379,12 +382,11 @@ fn with_text(
     content_type: Option<&str>,
     bytes: Vec<u8>,
 ) -> Result<(LoadedDocument, String), LoaderError> {
-    let document = parse_body(requested, &retrieval, content_type, &bytes)?;
-    // Neither parser accepts anything but UTF-8, so this never fails.
     let text = String::from_utf8(bytes).map_err(|error| LoaderError::Parse {
         uri: retrieval.as_str().to_string(),
         source: <serde_json::Error as serde::de::Error>::custom(error),
     })?;
+    let document = parse_str(requested, &retrieval, content_type, &text)?;
     Ok((LoadedDocument::new(document, retrieval), text))
 }
 
@@ -395,18 +397,18 @@ fn check_scheme(uri: &Url) -> Result<(), LoaderError> {
     }
 }
 
-fn parse_body(
+fn parse_str(
     requested: &Url,
     retrieval: &Url,
     content_type: Option<&str>,
-    bytes: &[u8],
+    text: &str,
 ) -> Result<Value, LoaderError> {
     // Preserve the original request's extension hint across redirects. Either
     // URL may add a YAML hint, but an explicit non-YAML media type wins over both.
     if is_yaml(content_type, requested) || is_yaml(content_type, retrieval) {
-        parse_yaml(retrieval, bytes)
+        parse_yaml(retrieval, text)
     } else {
-        serde_json::from_slice(bytes).map_err(|source| LoaderError::Parse {
+        serde_json::from_str(text).map_err(|source| LoaderError::Parse {
             uri: retrieval.as_str().to_string(),
             source,
         })
@@ -487,8 +489,8 @@ fn hex_val(b: u8) -> Option<u8> {
 mod yaml_value;
 
 #[cfg(feature = "yaml")]
-fn parse_yaml(uri: &Url, bytes: &[u8]) -> Result<Value, LoaderError> {
-    serde_saphyr::from_slice_with_options::<yaml_value::JsonValue>(bytes, yaml_options())
+fn parse_yaml(uri: &Url, text: &str) -> Result<Value, LoaderError> {
+    serde_saphyr::from_str_with_options::<yaml_value::JsonValue>(text, yaml_options())
         .map(yaml_value::JsonValue::into_inner)
         .map_err(|yaml_err| LoaderError::Parse {
             uri: uri.as_str().to_string(),
@@ -546,7 +548,7 @@ fn yaml_options() -> serde_saphyr::Options {
 
 #[cfg(not(feature = "yaml"))]
 #[allow(dead_code)]
-fn parse_yaml(_uri: &Url, _bytes: &[u8]) -> Result<Value, LoaderError> {
+fn parse_yaml(_uri: &Url, _text: &str) -> Result<Value, LoaderError> {
     unreachable!("parse_yaml is only reached when the `yaml` feature is enabled")
 }
 
@@ -605,7 +607,7 @@ mod yaml_tests {
 
     fn parse(yaml: &str) -> Result<Value, String> {
         let uri = Url::parse("https://example.test/spec.yaml").unwrap();
-        parse_yaml(&uri, yaml.as_bytes()).map_err(|e| match e {
+        parse_yaml(&uri, yaml).map_err(|e| match e {
             LoaderError::Parse { source, .. } => source.to_string(),
             other => panic!("unexpected error: {other}"),
         })
@@ -872,6 +874,18 @@ mod tests {
             source: std::io::Error::other("truncated"),
         };
         assert!(io_err.to_string().contains("response body"));
+    }
+
+    #[test]
+    fn with_text_rejects_invalid_utf8_with_retrieval_uri() {
+        let requested = Url::parse("https://example.test/start").unwrap();
+        let retrieval = Url::parse("https://example.test/final.json").unwrap();
+        let err = with_text(&requested, retrieval.clone(), None, vec![0xff, 0xfe])
+            .expect_err("invalid UTF-8 must error");
+        match err {
+            LoaderError::Parse { uri, .. } => assert_eq!(uri, retrieval.as_str()),
+            other => panic!("expected LoaderError::Parse, got {other:?}"),
+        }
     }
 
     #[test]

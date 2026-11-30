@@ -328,3 +328,32 @@ async fn async_file_fetcher_enforces_root_and_max_bytes_and_symlink_policy() {
         Err(LoaderError::ReadFile { .. })
     ));
 }
+
+#[cfg(all(feature = "async", feature = "yaml"))]
+#[tokio::test]
+async fn async_file_fetcher_fetch_document_text_parses_yaml() {
+    let body = "title: caf\u{e9}\ncount: 2\n";
+    let file = TempFile::write("async-text.yaml", body.as_bytes());
+    let (loaded, text) = AsyncFileFetcher::new()
+        .fetch_document_text(&file.url())
+        .await
+        .expect("fetch YAML document text ok");
+    assert_eq!(
+        loaded.document,
+        serde_json::json!({ "title": "caf\u{e9}", "count": 2 })
+    );
+    assert_eq!(loaded.retrieval_uri, file.url());
+    assert_eq!(text, body);
+
+    let raw = file.url().as_str().replace(".yaml", "%2eyaml");
+    let encoded_url = Url::parse(&raw).unwrap();
+    let (loaded, text) = AsyncFileFetcher::new()
+        .fetch_document_text(&encoded_url)
+        .await
+        .expect("percent-encoded .yaml must parse as YAML");
+    assert_eq!(
+        loaded.document,
+        serde_json::json!({ "title": "caf\u{e9}", "count": 2 })
+    );
+    assert_eq!(text, body);
+}

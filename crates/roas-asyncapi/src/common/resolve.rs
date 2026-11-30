@@ -199,13 +199,32 @@ where
     }
 }
 
+/// Which AsyncAPI major version a document declares.
+///
+/// Only the handful of fields whose meaning changed between v2 and v3
+/// turn on this — `security` holds Security Requirement objects in v2.6,
+/// but `SecurityScheme` objects in v3.x.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecVersion {
+    V2,
+    V3,
+}
+
+fn spec_version(root: &serde_json::Value) -> SpecVersion {
+    match root.get("asyncapi").and_then(serde_json::Value::as_str) {
+        Some(version) if version.starts_with("2.") => SpecVersion::V2,
+        _ => SpecVersion::V3,
+    }
+}
+
 /// Whether a pointer, judged by where it lands, names something other
 /// than `expected`.
 fn wrong_kind<T>(root: &serde_json::Value, path: &[String], expected: &str) -> bool
 where
     T: DeserializeOwned,
 {
-    if names_something_else(path, expected) {
+    let version = spec_version(root);
+    if names_something_else(path, expected, version) {
         return true;
     }
     // Nothing there, or nothing this document can say about what is
@@ -219,7 +238,7 @@ where
     // Where a chain ends is as much a position as where it starts: an
     // alias reached through an unmodelled location has only its far end
     // to be judged by.
-    if names_something_else(&terminal, expected) {
+    if names_something_else(&terminal, expected, version) {
         return true;
     }
     // A schema may be `true` or `false`, which no struct deserializes.
@@ -325,7 +344,6 @@ const MEMBERS: &[(&str, Role<'static>)] = &[
     ("variables", Role::Collection(Some("serverVariables"))),
     ("messages", Role::Collection(Some("messages"))),
     ("parameters", Role::Collection(Some("parameters"))),
-    ("security", Role::Collection(Some("securitySchemes"))),
     ("tags", Role::Collection(Some("tags"))),
     ("servers", Role::Collection(Some("servers"))),
     ("channel", Role::Object(Some("channels"))),
@@ -334,14 +352,16 @@ const MEMBERS: &[(&str, Role<'static>)] = &[
     ("reply", Role::Object(Some("replies"))),
 ];
 
-/// The members whose meaning depends on what holds them.
+/// The members whose meaning depends on what holds them (or on the
+/// AsyncAPI major version).
 ///
 /// A message's traits are message traits and a channel's bindings are
 /// channel bindings; v2.6 names a channel's operations after what they
-/// do; and `oneOf` holds messages under a message but schemas under a
-/// schema. None of that can be read off the member's own name, which is
-/// why these are settled before [`MEMBERS`].
-fn member_within<'a>(parent: Option<&str>, member: &str) -> Option<Role<'a>> {
+/// do and stores Security Requirement objects (not `SecurityScheme`s)
+/// under `security`; and `oneOf` holds messages under a message but
+/// schemas under a schema. None of that can be read off the member's
+/// own name, which is why these are settled before [`MEMBERS`].
+fn member_within<'a>(parent: Option<&str>, member: &str, version: SpecVersion) -> Option<Role<'a>> {
     Some(match (parent?, member) {
         ("messages" | "messageTraits", "traits") => Role::Collection(Some("messageTraits")),
         ("operations" | "operationTraits", "traits") => Role::Collection(Some("operationTraits")),
@@ -352,6 +372,12 @@ fn member_within<'a>(parent: Option<&str>, member: &str) -> Option<Role<'a>> {
         ("replies", "address") => Role::Object(Some("replyAddresses")),
         // v3 MultiFormatSchema.schema and v2.6 Parameter.schema both carry a schema.
         ("schemas" | "parameters", "schema") => Role::Object(Some("schemas")),
+        // v3.x `security` lists SecurityScheme objects (or `$ref`s to them);
+        // v2.6 `security` lists Security Requirement objects (`{ scheme: [scopes] }`).
+        ("servers" | "operations" | "operationTraits", "security") => match version {
+            SpecVersion::V2 => Role::Collection(Some("securityRequirements")),
+            SpecVersion::V3 => Role::Collection(Some("securitySchemes")),
+        },
         // v2.6 keeps a channel's two operations under the names of what
         // they do, and lets an operation carry several messages.
         ("channels", "publish" | "subscribe") => Role::Object(Some("operations")),
@@ -362,7 +388,7 @@ fn member_within<'a>(parent: Option<&str>, member: &str) -> Option<Role<'a>> {
 }
 
 /// The role of a token, given the role of the one before it.
-fn role_after<'a>(previous: Role<'a>, token: &'a str) -> Role<'a> {
+fn role_after<'a>(previous: Role<'a>, token: &'a str, version: SpecVersion) -> Role<'a> {
     let parent = match previous {
         // A key is whatever its collection holds.
         Role::Collection(kind) => return Role::Entry(kind),
@@ -375,6 +401,11 @@ fn role_after<'a>(previous: Role<'a>, token: &'a str) -> Role<'a> {
         Role::Either(kind) => Some(kind),
         Role::Object(kind) | Role::Entry(kind) => kind,
     };
+    // A v2.6 Security Requirement Object maps arbitrary scheme names to
+    // scope lists, so none of its keys name modelled objects.
+    if parent == Some("securityRequirements") {
+        return Role::Opaque;
+    }
     // Under `components` every member is a map of the kind it is named
     // for; elsewhere the model says.
     if parent == Some("components") && KINDS.contains(&token) {
@@ -385,7 +416,7 @@ fn role_after<'a>(previous: Role<'a>, token: &'a str) -> Role<'a> {
         return Role::Opaque;
     }
     // Some members mean different things in different places.
-    if let Some(role) = member_within(parent, token) {
+    if let Some(role) = member_within(parent, token, version) {
         return role;
     }
     MEMBERS
@@ -401,8 +432,8 @@ fn role_after<'a>(previous: Role<'a>, token: &'a str) -> Role<'a> {
 /// the pointer names. A pointer that starts outside the structure
 /// (`#/x-store/messages/c`) or passes through an extension has no role
 /// to speak of, and is judged on what it finds instead.
-fn names_something_else(path: &[String], expected: &str) -> bool {
-    let Some(role) = role_of(path) else {
+fn names_something_else(path: &[String], expected: &str, version: SpecVersion) -> bool {
+    let Some(role) = role_of(path, version) else {
         return false;
     };
     match role {
@@ -418,7 +449,7 @@ fn names_something_else(path: &[String], expected: &str) -> bool {
 
 /// The role of a pointer's last token, or `None` where the pointer
 /// starts outside anything this crate models.
-fn role_of(path: &[String]) -> Option<Role<'_>> {
+fn role_of(path: &[String], version: SpecVersion) -> Option<Role<'_>> {
     let Some(first) = path.first() else {
         // The document itself: a container of everything.
         return Some(Role::Collection(None));
@@ -433,7 +464,7 @@ fn role_of(path: &[String]) -> Option<Role<'_>> {
         _ => return None,
     };
     for token in &path[1..] {
-        role = role_after(role, token);
+        role = role_after(role, token, version);
     }
     Some(role)
 }
@@ -473,14 +504,15 @@ where
     // Serializing a document model cannot fail; falling back to `null`
     // keeps that from needing a branch, and leaves every pointer naming
     // nothing if it somehow does.
+    let snapshot = serde_json::to_value(document).unwrap_or_default();
+    let version = spec_version(&snapshot);
     // Position first: the document says what lives under
     // `#/components/schemas/…`, whether or not that particular key is
     // there, so naming one where a channel belongs is a kind error
     // rather than a missing one.
-    if names_something_else(&path, expected_kind) {
+    if names_something_else(&path, expected_kind, version) {
         return Resolution::WrongKind;
     }
-    let snapshot = serde_json::to_value(document).unwrap_or_default();
     if pointer::walk(&snapshot, &path).is_none() {
         return Resolution::Missing;
     }
@@ -1488,28 +1520,34 @@ mod tests {
         // opaque to kind inference (judged by JSON shape instead).
         assert!(!names_something_else(
             &path("/channels/c/address"),
-            "schemas"
+            "schemas",
+            SpecVersion::V3,
         ));
         assert!(!names_something_else(
             &path("/channels/c/address"),
-            "replyAddresses"
+            "replyAddresses",
+            SpecVersion::V3,
         ));
         // OperationReply.address IS a replyAddresses object.
         assert!(!names_something_else(
             &path("/operations/op/reply/address"),
-            "replyAddresses"
+            "replyAddresses",
+            SpecVersion::V3,
         ));
         assert!(names_something_else(
             &path("/operations/op/reply/address"),
-            "schemas"
+            "schemas",
+            SpecVersion::V3,
         ));
         assert!(!names_something_else(
             &path("/components/replies/r/address"),
-            "replyAddresses"
+            "replyAddresses",
+            SpecVersion::V3,
         ));
         assert!(names_something_else(
             &path("/components/replies/r/address"),
-            "messages"
+            "messages",
+            SpecVersion::V3,
         ));
         // MultiFormatSchema.schema and Parameter.schema ARE schemas.
         for schema_path in [
@@ -1517,8 +1555,159 @@ mod tests {
             "/components/schemas/mf/schema/properties/id",
             "/components/parameters/p/schema",
         ] {
-            assert!(!names_something_else(&path(schema_path), "schemas"));
-            assert!(names_something_else(&path(schema_path), "messages"));
+            assert!(!names_something_else(
+                &path(schema_path),
+                "schemas",
+                SpecVersion::V3
+            ));
+            assert!(names_something_else(
+                &path(schema_path),
+                "messages",
+                SpecVersion::V3
+            ));
         }
+    }
+
+    #[test]
+    fn security_classification_depends_on_asyncapi_major_version() {
+        let path = |p: &str| pointer::tokens(p).expect("pointer");
+
+        // In v2.6, `security` holds Security Requirement objects
+        // (`{ schemeName: [scopes] }`), never `SecurityScheme` objects.
+        for sec_path in [
+            "/servers/prod/security",
+            "/servers/prod/security/0",
+            "/channels/orders/publish/security/0",
+            "/channels/orders/subscribe/security/0",
+            "/components/operationTraits/auth/security/0",
+        ] {
+            assert!(
+                names_something_else(&path(sec_path), "securitySchemes", SpecVersion::V2),
+                "v2.6 `{sec_path}` must not be treated as a SecurityScheme"
+            );
+            assert!(
+                names_something_else(&path(sec_path), "schemas", SpecVersion::V2),
+                "v2.6 `{sec_path}` must not be treated as a Schema"
+            );
+        }
+        // Arbitrary scheme keys under a v2.6 Security Requirement (even one
+        // named `payload`) are opaque rather than modelled objects.
+        assert!(!names_something_else(
+            &path("/servers/prod/security/0/payload"),
+            "messages",
+            SpecVersion::V2,
+        ));
+        // v2.6 `components.securitySchemes` still holds `SecurityScheme`s.
+        assert!(!names_something_else(
+            &path("/components/securitySchemes/apiKey"),
+            "securitySchemes",
+            SpecVersion::V2,
+        ));
+
+        // In v3.x, `security` entries ARE `SecurityScheme` objects.
+        for sec_path in [
+            "/servers/prod/security/0",
+            "/operations/send/security/0",
+            "/components/operationTraits/auth/security/0",
+        ] {
+            assert!(
+                !names_something_else(&path(sec_path), "securitySchemes", SpecVersion::V3),
+                "v3.x `{sec_path}` should be recognized as a SecurityScheme"
+            );
+            assert!(
+                names_something_else(&path(sec_path), "schemas", SpecVersion::V3),
+                "v3.x `{sec_path}` should reject non-SecurityScheme expectations"
+            );
+        }
+        // The `security` list itself is still a collection, not a single scheme.
+        assert!(names_something_else(
+            &path("/servers/prod/security"),
+            "securitySchemes",
+            SpecVersion::V3,
+        ));
+    }
+
+    #[cfg(feature = "v2_6")]
+    #[test]
+    fn v2_6_security_requirement_is_wrong_kind_for_security_scheme_ref() {
+        use crate::v2_6::{Document, RefOr, SecurityScheme};
+
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "asyncapi": "2.6.0",
+            "info": { "title": "T", "version": "1" },
+            "servers": {
+                "prod": {
+                    "url": "broker.example.com",
+                    "protocol": "kafka",
+                    "security": [{ "apiKey": [] }]
+                }
+            },
+            "channels": {},
+            "components": {
+                "securitySchemes": {
+                    "apiKey": { "type": "userPassword" },
+                    "fromReq": { "$ref": "#/servers/prod/security/0" },
+                    "fromMissingReq": { "$ref": "#/servers/prod/security/9" }
+                }
+            }
+        }))
+        .expect("valid v2.6 doc");
+        let schemes = &doc
+            .components
+            .as_ref()
+            .expect("components")
+            .security_schemes;
+        assert!(matches!(
+            RefOr::<SecurityScheme>::get_item(&schemes["fromReq"], &doc),
+            Resolution::WrongKind
+        ));
+        assert!(matches!(
+            RefOr::<SecurityScheme>::get_item(&schemes["fromMissingReq"], &doc),
+            Resolution::WrongKind
+        ));
+        assert!(
+            RefOr::<SecurityScheme>::get_item(&schemes["apiKey"], &doc)
+                .found()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "v3_0")]
+    #[test]
+    fn v3_0_server_security_entry_still_classifies_as_security_scheme() {
+        use crate::v3_0::{Document, SecurityScheme};
+
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "asyncapi": "3.0.0",
+            "info": { "title": "T", "version": "1" },
+            "servers": {
+                "prod": {
+                    "host": "broker.example.com",
+                    "protocol": "kafka",
+                    "security": [{ "type": "userPassword" }]
+                }
+            }
+        }))
+        .expect("valid v3.0 doc");
+        assert!(matches!(
+            classify_unresolved::<_, SecurityScheme>(
+                &doc,
+                "/servers/prod/security/0",
+                "securitySchemes"
+            ),
+            Resolution::Opaque
+        ));
+        assert!(matches!(
+            classify_unresolved::<_, SecurityScheme>(
+                &doc,
+                "/servers/prod/security/9",
+                "securitySchemes"
+            ),
+            Resolution::Missing
+        ));
+        assert!(matches!(
+            classify_unresolved::<_, SecurityScheme>(&doc, "/servers/prod/security/0", "schemas"),
+            Resolution::WrongKind
+        ));
     }
 }

@@ -6,7 +6,7 @@ use crate::validation::Options;
 use crate::validation::{Context, PushError, ValidateWithContext};
 use lazy_regex::regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An object representing a Server.
 ///
@@ -107,26 +107,31 @@ impl ValidateWithContext<Spec> for Server {
     fn validate_with_context(&self, ctx: &mut Context<Spec>, path: String) {
         validate_unknown_fields(&self.extensions, ctx, &path);
         validate_required_string(&self.url, ctx, format!("{path}.url"));
-        let mut visited = HashSet::<String>::new();
+        let mut defined = BTreeSet::<String>::new();
         if let Some(variables) = &self.variables {
             for (name, variable) in variables {
                 variable.validate_with_context(ctx, format!("{path}.variables[{name}]"));
-                visited.insert(name.clone());
+                defined.insert(name.clone());
             }
-        };
+        }
+        // Track placeholders separately so a `{var}` that appears more than
+        // once in the URL doesn't get spuriously reported as undefined on
+        // its second occurrence.
+        let mut used = BTreeSet::<String>::new();
         for (_, [name]) in regex!(r"\{([a-zA-Z0-9.\-_]+)}")
             .captures_iter(&self.url)
             .map(|c| c.extract())
         {
-            if !visited.remove(name) {
+            if !defined.contains(name) {
                 ctx.error(
                     path.clone(),
                     format_args!(".url: `{name}` is not defined in `variables`"),
                 );
             }
+            used.insert(name.to_owned());
         }
         if !ctx.is_option(Options::IgnoreUnusedServerVariables) {
-            for name in visited {
+            for name in defined.difference(&used) {
                 ctx.error(
                     path.clone(),
                     format_args!(".variables[{name}]: unused in `url`"),
@@ -599,6 +604,72 @@ mod tests {
             0,
             "ignore used variable: {:?}",
             ctx.errors
+        );
+    }
+
+    #[test]
+    fn repeated_placeholder_in_url_does_not_false_undefined() {
+        let spec = Spec::default();
+        let mut ctx = Context::new(&spec, Options::new());
+        Server {
+            url: "https://{host}/{host}".to_owned(),
+            variables: Some(BTreeMap::from([(
+                String::from("host"),
+                ServerVariable {
+                    default: String::from("api.example.com"),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        }
+        .validate_with_context(&mut ctx, String::from("server"));
+        assert!(
+            ctx.errors.is_empty(),
+            "no errors expected for repeated placeholder: {:?}",
+            ctx.errors
+        );
+    }
+
+    #[test]
+    fn unused_variables_reported_in_deterministic_sorted_order() {
+        let spec = Spec::default();
+        let mut ctx = Context::new(&spec, Options::new());
+        Server {
+            url: "https://example.com".to_owned(),
+            variables: Some(BTreeMap::from([
+                (
+                    String::from("zeta"),
+                    ServerVariable {
+                        default: String::from("z"),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    String::from("alpha"),
+                    ServerVariable {
+                        default: String::from("a"),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    String::from("mid"),
+                    ServerVariable {
+                        default: String::from("m"),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        }
+        .validate_with_context(&mut ctx, String::from("server"));
+        let rendered: Vec<String> = ctx.errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "server.variables[alpha]: unused in `url`",
+                "server.variables[mid]: unused in `url`",
+                "server.variables[zeta]: unused in `url`",
+            ]
         );
     }
 

@@ -1,11 +1,11 @@
 //! Path Items
 
-use crate::common::reference::RefOr;
+use crate::common::reference::{RefOr, is_internal_pointer};
 use crate::v3_0::operation::Operation;
 use crate::v3_0::parameter::Parameter;
 use crate::v3_0::server::Server;
 use crate::v3_0::spec::Spec;
-use crate::validation::{Context, PushError, ValidateWithContext};
+use crate::validation::{Context, Options, PushError, ValidateWithContext};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -225,10 +225,29 @@ impl<'de> Deserialize<'de> for PathItem {
 
 impl ValidateWithContext<Spec> for PathItem {
     fn validate_with_context(&self, ctx: &mut Context<Spec>, path: String) {
-        if let Some(r) = &self.reference
-            && r.is_empty()
-        {
-            ctx.error(path.clone(), ".$ref: must not be empty");
+        if let Some(r) = &self.reference {
+            if r.is_empty() {
+                ctx.error(path.clone(), ".$ref: must not be empty");
+            } else if !is_internal_pointer(r)
+                && !ctx.is_option(Options::IgnoreExternalReferences)
+                && ctx.visit(r.clone())
+            {
+                let resolved = ctx
+                    .loader
+                    .as_deref_mut()
+                    .map(|l| l.resolve_reference_as::<PathItem>(r));
+                match resolved {
+                    Some(Ok(d)) => d.validate_with_context(ctx, r.clone()),
+                    Some(Err(source)) => ctx.error(
+                        path.clone(),
+                        format_args!(".$ref: failed to resolve external reference `{r}`: {source}"),
+                    ),
+                    None => ctx.error(
+                        path.clone(),
+                        format_args!(".$ref: external reference `{r}` is not supported"),
+                    ),
+                }
+            }
         }
 
         if let Some(operations) = &self.operations {
@@ -624,6 +643,83 @@ mod tests {
         assert!(
             v.get("non-x-key").is_none(),
             "non-x- key must be absent from output: {v}"
+        );
+    }
+
+    #[test]
+    fn path_item_external_ref_resolves_via_loader_and_handles_failure_and_cycle() {
+        use crate::loader::Loader;
+
+        let spec = Spec::default();
+        let pi = PathItem {
+            reference: Some("https://example.test/paths.json#/Pets".into()),
+            ..Default::default()
+        };
+
+        // Without a loader, external ref surfaces as unsupported.
+        let mut ctx = Context::new(&spec, Options::new());
+        pi.validate_with_context(&mut ctx, "#.paths[/pets]".into());
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("not supported")),
+            "expected not supported without loader: {:?}",
+            ctx.errors,
+        );
+
+        // With a loader holding a valid target, validation succeeds.
+        let mut loader = Loader::new();
+        loader
+            .preload_resource(
+                "https://example.test/paths.json",
+                json!({
+                    "Pets": {
+                        "get": {
+                            "responses": { "200": { "description": "ok" } }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        pi.validate_with_context(&mut ctx, "#.paths[/pets]".into());
+        assert!(ctx.errors.is_empty(), "unexpected errors: {:?}", ctx.errors);
+
+        // Missing pointer in loader surfaces a resolve failure.
+        let missing = PathItem {
+            reference: Some("https://example.test/paths.json#/Missing".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut loader);
+        missing.validate_with_context(&mut ctx, "#.paths[/missing]".into());
+        assert!(
+            ctx.errors.iter().any(|e| e.contains("failed to resolve")),
+            "expected failed to resolve error: {:?}",
+            ctx.errors,
+        );
+
+        // Cyclic external PathItem `$ref` terminates cleanly.
+        let mut cycle_loader = Loader::new();
+        cycle_loader
+            .preload_resource(
+                "https://example.test/a.json",
+                json!({ "A": { "$ref": "b.json#/B" } }),
+            )
+            .unwrap();
+        cycle_loader
+            .preload_resource(
+                "https://example.test/b.json",
+                json!({ "B": { "$ref": "a.json#/A" } }),
+            )
+            .unwrap();
+        let cyclic = PathItem {
+            reference: Some("https://example.test/a.json#/A".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::new(&spec, Options::new()).with_loader(&mut cycle_loader);
+        cyclic.validate_with_context(&mut ctx, "#.paths[/loop]".into());
+        assert!(
+            ctx.errors.is_empty(),
+            "cycle must terminate cleanly without errors: {:?}",
+            ctx.errors,
         );
     }
 }

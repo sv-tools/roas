@@ -320,7 +320,7 @@ fn transform_paths(paths: &mut Value, ctx: &PathCtx<'_>) {
             }
         }
         for (method, op) in item_obj.iter_mut() {
-            if !is_http_method(method) {
+            if !is_path_item_operation_key(method) || !op.is_object() {
                 continue;
             }
             transform_operation(op, ctx, path_body.as_ref(), &path_forms);
@@ -363,11 +363,11 @@ fn ref_local_name<'a>(p: &'a Value, prefix: &str) -> Option<&'a str> {
     p.get("$ref")?.as_str()?.strip_prefix(prefix)
 }
 
-fn is_http_method(name: &str) -> bool {
-    matches!(
+fn is_path_item_operation_key(name: &str) -> bool {
+    !matches!(
         name,
-        "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace"
-    )
+        "$ref" | "parameters" | "summary" | "description" | "servers"
+    ) && !name.starts_with("x-")
 }
 
 fn transform_operation(
@@ -3438,6 +3438,53 @@ mod tests {
             v["paths"]["/login"]["post"].get("requestBody").is_none()
                 || v["paths"]["/login"]["post"]["requestBody"].is_null(),
             "no requestBody should be generated"
+        );
+    }
+
+    #[test]
+    fn custom_http_method_on_v2_path_item_is_transformed() {
+        let v2: V2Spec = serde_json::from_value(serde_json::json!({
+            "swagger": "2.0",
+            "info": { "title": "T", "version": "1.0" },
+            "consumes": ["application/json"],
+            "produces": ["application/json"],
+            "paths": {
+                "/items": {
+                    "search": {
+                        "parameters": [
+                            {
+                                "name": "q",
+                                "in": "query",
+                                "type": "string"
+                            },
+                            {
+                                "name": "filter",
+                                "in": "body",
+                                "schema": { "type": "object" }
+                            }
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "schema": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let v3 = V3Spec::try_from(v2).expect("v2 custom method must convert to v3.0");
+        let val = serde_json::to_value(&v3).unwrap();
+        let op = &val["paths"]["/items"]["search"];
+        assert_eq!(op["parameters"][0]["schema"]["type"], "string");
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["type"],
+            "object"
+        );
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["type"],
+            "array"
         );
     }
 }

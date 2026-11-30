@@ -218,7 +218,9 @@ impl ValidateWithContext for Step {
 
         ctx.validate_map_keys("outputs", &self.outputs);
         for (name, output) in &self.outputs {
-            ctx.in_key("outputs", name, |ctx| output.validate_with_context(ctx));
+            ctx.in_key("outputs", name, |ctx| {
+                output.validate_output_with_context(ctx);
+            });
         }
         ctx.validate_unknown_fields(&self.extensions);
     }
@@ -422,6 +424,38 @@ mod tests {
             validate(&step)
                 .iter()
                 .any(|e| e == "#.steps[0].outputs.id.selector: must not be empty")
+        );
+    }
+
+    #[test]
+    fn non_string_literal_outputs_are_rejected() {
+        let step: Step = serde_json::from_value(json!({
+            "stepId": "s",
+            "workflowId": "wf",
+            "outputs": {
+                "ok": "$response.body.id",
+                "num": 42,
+                "flag": true,
+                "nothing": null,
+                "list": [1, 2],
+                "obj": { "k": "v" },
+            },
+        }))
+        .unwrap();
+        let errs = validate(&step);
+        for key in ["num", "flag", "nothing", "list", "obj"] {
+            assert!(
+                errs.iter().any(|e| {
+                    e == &format!(
+                        "#.steps[0].outputs.{key}: output value must be a runtime expression string or a Selector object"
+                    )
+                }),
+                "missing error for `{key}` in {errs:?}"
+            );
+        }
+        assert!(
+            !errs.iter().any(|e| e.contains(".outputs.ok")),
+            "unexpected error for string output: {errs:?}"
         );
     }
 
