@@ -3101,6 +3101,7 @@ dependencies = [
  "oxc_regular_expression",
  "regex",
  "roas",
+ "roas-asyncapi",
  "serde",
  "serde-saphyr",
  "serde_json",

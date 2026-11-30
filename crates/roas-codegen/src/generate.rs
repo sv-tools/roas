@@ -298,13 +298,17 @@ fn blame_templates(error: GenerateError, config: &Config) -> GenerateError {
 
 /// The lowered description and what was said on the way, before any
 /// backend runs. `ir` is `None` when nothing can be generated at all.
-struct Prepared {
-    ir: Option<crate::ir::Ir>,
-    diagnostics: Vec<Diagnostic>,
-    source: String,
+pub(crate) struct Prepared {
+    pub(crate) ir: Option<crate::ir::Ir>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) source: String,
 }
 
-fn prepare(document: &ValidatedSourceDocument, config: &Config) -> Result<Prepared, GenerateError> {
+pub(crate) fn check_config_and_fidelity(
+    uri: &url::Url,
+    fidelity: Fidelity,
+    config: &Config,
+) -> Result<(), GenerateError> {
     if config.exact_numbers {
         if !cfg!(feature = "exact-numbers") {
             return Err(GenerateError::Config(
@@ -312,11 +316,9 @@ fn prepare(document: &ValidatedSourceDocument, config: &Config) -> Result<Prepar
                     .into(),
             ));
         }
-        if document.fidelity() != Fidelity::Exact {
+        if fidelity != Fidelity::Exact {
             return Err(GenerateError::Fidelity(format!(
-                "{} was read with {:?} fidelity; only JSON text yields exact numbers",
-                document.uri(),
-                document.fidelity()
+                "{uri} was read with {fidelity:?} fidelity; only JSON text yields exact numbers"
             )));
         }
     }
@@ -326,6 +328,83 @@ fn prepare(document: &ValidatedSourceDocument, config: &Config) -> Result<Prepar
         Target::Rust => check_rust(config)?,
         Target::Go => check_go(config)?,
     }
+    Ok(())
+}
+
+pub(crate) fn prepare_from_front(
+    front: &crate::front::Front,
+    uri: &url::Url,
+    config: &Config,
+    mut diagnostics: Vec<Diagnostic>,
+    extra_suppressed: &[SchemaId],
+    source_pointer: fn(&str) -> String,
+    map_diagnostics: impl Fn(&mut [Diagnostic]),
+) -> Prepared {
+    let mut ir = lower::lower(front, config);
+
+    // A schema the reference report (or front-end) refused is not generated either.
+    let mut refused: Vec<SchemaId> = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.schema_id.clone())
+        .collect();
+    refused.extend(extra_suppressed.iter().cloned());
+    if !refused.is_empty() {
+        for id in ir.types.keys().cloned().collect::<Vec<_>>() {
+            let source_ptr = source_pointer(&crate::diagnostic::source_of(&id.pointer));
+            if refused.iter().any(|r| {
+                r.uri == id.uri
+                    && (source_ptr == r.pointer
+                        || r.pointer.starts_with(&format!("{source_ptr}/"))
+                        || id.pointer == r.pointer
+                        || r.pointer.starts_with(&format!("{}/", id.pointer)))
+            }) {
+                ir.types.get_mut(&id).expect("present").has_error = true;
+            }
+        }
+        // Re-run suppression with the extra errors.
+        ir.suppress();
+    }
+    // What was left out of a parent's union, once it is settled whether
+    // the parent is generated at all.
+    for (parent, note) in std::mem::take(&mut ir.union_notes) {
+        if ir.suppressed.contains(&parent) {
+            continue;
+        }
+        // What the union reads the tag as now, once every pass is done.
+        let read_as = ir.types.values().find_map(|def| match &def.kind {
+            crate::ir::TypeKind::UnionTagged(u) if u.parent.as_ref() == Some(&parent) => u
+                .fallback
+                .and_then(|i| u.variants[i].suggested_name.first().cloned()),
+            _ => None,
+        });
+        ir.diagnostics
+            .push(crate::lower::union_note(&parent, &note, read_as.as_deref()));
+    }
+    map_diagnostics(&mut ir.diagnostics);
+    diagnostics.append(&mut ir.diagnostics);
+    if config.validation {
+        let opted_out = |def: &crate::ir::TypeDef| {
+            def.component
+                .as_ref()
+                .and_then(|name| config.types.get(name))
+                .and_then(|t| t.validation)
+                == Some(false)
+        };
+        let mut checked = crate::checks::diagnostics(&ir, &opted_out);
+        map_diagnostics(&mut checked);
+        diagnostics.append(&mut checked);
+    }
+
+    Prepared {
+        ir: Some(ir),
+        diagnostics,
+        source: source_name(uri),
+    }
+}
+
+fn prepare(document: &ValidatedSourceDocument, config: &Config) -> Result<Prepared, GenerateError> {
+    check_config_and_fidelity(document.uri(), document.fidelity(), config)?;
     let mut diagnostics = document.diagnostics();
 
     // The root dialect decides what every keyword means.
@@ -362,75 +441,29 @@ fn prepare(document: &ValidatedSourceDocument, config: &Config) -> Result<Prepar
         v3_0_source: matches!(document.version(), SourceVersion::V3_0),
     }
     .translate(document.spec());
-    let mut ir = lower::lower(&front, config);
-
-    // A schema the reference report refused is not generated either.
-    let refused: Vec<SchemaId> = diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| d.schema_id.clone())
-        .collect();
-    if !refused.is_empty() {
-        for id in ir.types.keys().cloned().collect::<Vec<_>>() {
-            let source_ptr = source_pointer(&crate::diagnostic::source_of(&id.pointer));
-            if refused.iter().any(|r| {
-                r.uri == id.uri
-                    && (source_ptr == r.pointer || r.pointer.starts_with(&format!("{source_ptr}/")))
-            }) {
-                ir.types.get_mut(&id).expect("present").has_error = true;
-            }
-        }
-        // Re-run suppression with the extra errors.
-        ir.suppress();
-    }
-    // What was left out of a parent's union, once it is settled whether
-    // the parent is generated at all.
-    for (parent, note) in std::mem::take(&mut ir.union_notes) {
-        if ir.suppressed.contains(&parent) {
-            continue;
-        }
-        // What the union reads the tag as now, once every pass is done.
-        let read_as = ir.types.values().find_map(|def| match &def.kind {
-            crate::ir::TypeKind::UnionTagged(u) if u.parent.as_ref() == Some(&parent) => u
-                .fallback
-                .and_then(|i| u.variants[i].suggested_name.first().cloned()),
-            _ => None,
-        });
-        ir.diagnostics
-            .push(crate::lower::union_note(&parent, &note, read_as.as_deref()));
-    }
-    point_into_source(&mut ir.diagnostics, document.version());
-    diagnostics.append(&mut ir.diagnostics);
-    if config.validation {
-        let opted_out = |def: &crate::ir::TypeDef| {
-            def.component
-                .as_ref()
-                .and_then(|name| config.types.get(name))
-                .and_then(|t| t.validation)
-                == Some(false)
-        };
-        let mut checked = crate::checks::diagnostics(&ir, &opted_out);
-        point_into_source(&mut checked, document.version());
-        diagnostics.append(&mut checked);
-    }
-
-    Ok(Prepared {
-        ir: Some(ir),
+    let version = document.version();
+    Ok(prepare_from_front(
+        &front,
+        document.uri(),
+        config,
         diagnostics,
-        source: source_name(document.uri()),
-    })
+        &[],
+        source_pointer,
+        |diags| point_into_source(diags, version),
+    ))
 }
 
-/// Generate from a validated document.
-pub fn generate(
-    document: &ValidatedSourceDocument,
+pub(crate) fn emit_prepared(
+    prepared: Prepared,
+    uri: &url::Url,
     config: &Config,
+    map_diagnostics: impl Fn(&mut [Diagnostic]),
 ) -> Result<Generation, GenerateError> {
     let Prepared {
         ir,
         mut diagnostics,
         source,
-    } = prepare(document, config)?;
+    } = prepared;
     let Some(ir) = ir else {
         return Ok(Generation {
             target: config.target,
@@ -443,7 +476,7 @@ pub fn generate(
         Target::Rust => {
             let mut output =
                 rust::emit(&ir, config, &source).map_err(|e| blame_templates(e, config))?;
-            point_into_source(&mut output.diagnostics, document.version());
+            map_diagnostics(&mut output.diagnostics);
             diagnostics.extend(output.diagnostics);
             let dependencies = Dependencies {
                 rust: output.dependencies,
@@ -454,7 +487,7 @@ pub fn generate(
         Target::Go => {
             let mut output =
                 go::emit(&ir, config, &source).map_err(|e| blame_templates(e, config))?;
-            point_into_source(&mut output.diagnostics, document.version());
+            map_diagnostics(&mut output.diagnostics);
             diagnostics.extend(output.diagnostics);
             let dependencies = Dependencies {
                 rust: Vec::new(),
@@ -467,7 +500,7 @@ pub fn generate(
         diagnostics.push(Diagnostic {
             severity: Severity::Warning,
             kind: DiagnosticKind::Unformatted,
-            schema_id: SchemaId::new(document.uri().clone(), ""),
+            schema_id: SchemaId::new(uri.clone(), ""),
             pointer: String::new(),
             message: format!(
                 "the output is not formatted, so it differs from a formatted run: {reason}"
@@ -483,6 +516,18 @@ pub fn generate(
     })
 }
 
+/// Generate from a validated document.
+pub fn generate(
+    document: &ValidatedSourceDocument,
+    config: &Config,
+) -> Result<Generation, GenerateError> {
+    let prepared = prepare(document, config)?;
+    let version = document.version();
+    emit_prepared(prepared, document.uri(), config, |diags| {
+        point_into_source(diags, version);
+    })
+}
+
 /// The context the templates receive, and what the generator said while
 /// building it — a type an `Error` suppressed is missing from `context`.
 #[derive(Debug, Clone)]
@@ -494,13 +539,11 @@ pub struct TemplateContext {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// The exact context the templates receive. For writing templates; it is
-/// what `roas openapi generate --print-context` prints.
-pub fn template_context(
-    document: &ValidatedSourceDocument,
+pub(crate) fn context_prepared(
+    prepared: Prepared,
     config: &Config,
+    map_diagnostics: impl Fn(&mut [Diagnostic]),
 ) -> Result<TemplateContext, GenerateError> {
-    let prepared = prepare(document, config)?;
     let Some(ir) = prepared.ir else {
         return Err(GenerateError::NothingToGenerate(prepared.diagnostics));
     };
@@ -509,13 +552,24 @@ pub fn template_context(
         Target::Go => go::context(&ir, config, &prepared.source)?,
     };
     let mut diagnostics = prepared.diagnostics;
-    point_into_source(&mut more, document.version());
+    map_diagnostics(&mut more);
     diagnostics.extend(more);
     sort_diagnostics(&mut diagnostics);
     Ok(TemplateContext {
         context,
         diagnostics,
     })
+}
+
+/// The exact context the templates receive. For writing templates; it is
+/// what `roas openapi generate --print-context` prints.
+pub fn template_context(
+    document: &ValidatedSourceDocument,
+    config: &Config,
+) -> Result<TemplateContext, GenerateError> {
+    let prepared = prepare(document, config)?;
+    let version = document.version();
+    context_prepared(prepared, config, |diags| point_into_source(diags, version))
 }
 
 /// Point a diagnostic into a 2.0 source as written: its schemas are read
@@ -565,14 +619,10 @@ fn sort_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
     });
 }
 
-/// The files as the templates render them, before the syntax check and
-/// the formatter: what to look at when a template produces something the
-/// formatter refuses.
-pub fn render(
-    document: &ValidatedSourceDocument,
+pub(crate) fn render_prepared(
+    prepared: Prepared,
     config: &Config,
 ) -> Result<Vec<GeneratedFile>, GenerateError> {
-    let prepared = prepare(document, config)?;
     let Some(ir) = prepared.ir else {
         return Err(GenerateError::NothingToGenerate(prepared.diagnostics));
     };
@@ -580,6 +630,16 @@ pub fn render(
         Target::Rust => rust::render(&ir, config, &prepared.source),
         Target::Go => go::render(&ir, config, &prepared.source),
     }
+}
+
+/// The files as the templates render them, before the syntax check and
+/// the formatter: what to look at when a template produces something the
+/// formatter refuses.
+pub fn render(
+    document: &ValidatedSourceDocument,
+    config: &Config,
+) -> Result<Vec<GeneratedFile>, GenerateError> {
+    render_prepared(prepare(document, config)?, config)
 }
 
 /// A template directory that changes nothing, to show what can be

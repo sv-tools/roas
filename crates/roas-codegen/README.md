@@ -1,11 +1,13 @@
 # roas-codegen
 
-Generates Rust and Go types from OpenAPI descriptions — every version from 2.0 to 3.2 — on top of the [`roas`](https://crates.io/crates/roas) models.
+Generates Rust and Go types from OpenAPI descriptions (2.0 to 3.2) and AsyncAPI descriptions (2.6, 3.0, 3.1) on top of the [`roas`](https://crates.io/crates/roas) and [`roas-asyncapi`](https://crates.io/crates/roas-asyncapi) models.
 
 [![crates.io](https://img.shields.io/crates/v/roas-codegen.svg)](https://crates.io/crates/roas-codegen)
 [![docs.rs](https://docs.rs/roas-codegen/badge.svg)](https://docs.rs/roas-codegen)
 
-A description goes in, is version-detected, parsed, normalized to OpenAPI 3.2 and validated; every schema is lowered to a language-neutral representation where the hard decisions are already made; and a backend renders it, in Rust or in Go.
+A description goes in, is version-detected, parsed, normalized (to OpenAPI 3.2 or AsyncAPI 3.1) and validated; every schema is lowered to a language-neutral representation where the hard decisions are already made; and a backend renders it, in Rust or in Go.
+
+For AsyncAPI descriptions, use the `roas_codegen::asyncapi` module (`AsyncApiDocument::parse`, `validate`, `generate`, `render`, `template_context`), which collects types from `components.schemas` as well as inline message `payload` and `headers` schemas (with `Message.traits` applied) and supports AsyncAPI Schema, JSON Schema draft-07, and OpenAPI 3.0 `MultiFormatSchema` entries.
 
 ## Quick start
 
