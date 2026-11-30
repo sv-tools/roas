@@ -9,14 +9,14 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/sv-tools/roas"
 
 [workspace.dependencies]
-roas = { version = "0.24.0", path = "crates/roas", default-features = false }
-roas-arazzo = { version = "0.5.0", path = "crates/roas-arazzo", default-features = false }
-roas-arazzo-executor = { version = "0.4.0", path = "crates/roas-arazzo-executor", default-features = false }
-roas-asyncapi = { version = "0.6.0", path = "crates/roas-asyncapi", default-features = false }
-roas-codegen = { version = "0.2.0", path = "crates/roas-codegen", default-features = false }
-roas-file-fetcher = { version = "0.4.0", path = "crates/roas-file-fetcher", default-features = false }
-roas-http-fetcher = { version = "0.5.0", path = "crates/roas-http-fetcher", default-features = false }
-roas-overlay = { version = "0.5.0", path = "crates/roas-overlay", default-features = false }
+roas = { version = "0.24.1", path = "crates/roas", default-features = false }
+roas-arazzo = { version = "0.5.1", path = "crates/roas-arazzo", default-features = false }
+roas-arazzo-executor = { version = "0.4.1", path = "crates/roas-arazzo-executor", default-features = false }
+roas-asyncapi = { version = "0.6.1", path = "crates/roas-asyncapi", default-features = false }
+roas-codegen = { version = "0.3.0", path = "crates/roas-codegen", default-features = false }
+roas-file-fetcher = { version = "0.4.1", path = "crates/roas-file-fetcher", default-features = false }
+roas-http-fetcher = { version = "0.5.1", path = "crates/roas-http-fetcher", default-features = false }
+roas-overlay = { version = "0.5.1", path = "crates/roas-overlay", default-features = false }
 actix-web = { version = "4.15", default-features = false }
 anyhow = "1.0.99"
 axum = "0.8"
