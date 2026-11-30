@@ -27,7 +27,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use notify::RecursiveMode;
-use notify_debouncer_mini::{Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebouncedEventBatch, Debouncer, new_debouncer};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -247,6 +247,22 @@ fn watch_target(watch_path: &Path) -> (PathBuf, Option<std::ffi::OsString>) {
     (watch_dir, target_name)
 }
 
+fn should_reload_for_batch(
+    batch: &DebouncedEventBatch,
+    target_name: Option<&std::ffi::OsStr>,
+) -> bool {
+    match batch {
+        DebouncedEventBatch::Events(events) => target_name.is_none_or(|name| {
+            events
+                .iter()
+                .any(|ev| ev.path.file_name().is_some_and(|n| n == name))
+        }),
+        // Backend reported missed events: reload to stay in sync.
+        DebouncedEventBatch::Rescan => true,
+        _ => false,
+    }
+}
+
 /// Spawn a debounced filesystem watcher on `source.file`. On each detected
 /// change we re-run the spec-building pipeline and, on success, swap the
 /// cached JSON and broadcast a reload to every SSE subscriber. Parse
@@ -265,16 +281,11 @@ fn spawn_file_watcher(
         move |res: notify_debouncer_mini::DebounceEventResult| {
             // Watch the parent directory so atomic editor saves (write temp +
             // rename over target) don't detach the watcher, and only trigger
-            // on events targeting our file name.
-            if let Ok(events) = res {
-                let matches = target_name.as_deref().is_none_or(|name| {
-                    events
-                        .iter()
-                        .any(|ev| ev.path.file_name().is_some_and(|n| n == name))
-                });
-                if matches {
-                    let _ = event_tx.send(());
-                }
+            // on events targeting our file name (or a backend rescan).
+            if let Ok(batch) = res
+                && should_reload_for_batch(&batch, target_name.as_deref())
+            {
+                let _ = event_tx.send(());
             }
         },
     )
@@ -1121,5 +1132,26 @@ mod tests {
 
         drop(prepared);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn should_reload_for_batch_handles_events_and_rescan() {
+        use notify_debouncer_mini::{DebouncedEvent, DebouncedEventKind};
+        let target = Some(std::ffi::OsStr::new("spec.yaml"));
+        let matching = DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+            PathBuf::from("/tmp/spec.yaml"),
+            DebouncedEventKind::Any,
+        )]);
+        let unrelated = DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+            PathBuf::from("/tmp/other.yaml"),
+            DebouncedEventKind::Any,
+        )]);
+        assert!(should_reload_for_batch(&matching, target));
+        assert!(!should_reload_for_batch(&unrelated, target));
+        assert!(should_reload_for_batch(&unrelated, None));
+        assert!(should_reload_for_batch(
+            &DebouncedEventBatch::Rescan,
+            target
+        ));
     }
 }
