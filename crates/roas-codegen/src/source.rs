@@ -251,7 +251,7 @@ impl SourceDocument {
 /// A [`serde_saphyr::Budget`] stays on, raised so large specs fit: it rejects
 /// alias bombs, nesting past 64 levels, documents past 10M nodes or
 /// 64 MiB of scalar text, and an anchored node past 1M events.
-fn parse_yaml(bytes: &[u8]) -> Result<serde_json::Value, serde_saphyr::Error> {
+pub(crate) fn parse_yaml(bytes: &[u8]) -> Result<serde_json::Value, serde_saphyr::Error> {
     let options = serde_saphyr::options! {
         // Same options in every roas crate; keep the copies in step
         // (`grep -rn 'strict_booleans: true' crates`). The budget is raised

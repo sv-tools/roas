@@ -33,6 +33,178 @@ pub(crate) fn v2_losses(raw: &Value, uri: &Url, out: &mut Vec<Diagnostic>) {
     );
 }
 
+/// Report every reference the first release does not resolve, for an
+/// AsyncAPI 2.6 / 3.0 / 3.1 description.
+///
+/// Mirrors [`reference_restrictions`] while respecting AsyncAPI's
+/// document layout: `examples` (message examples carrying arbitrary
+/// `headers`/`payload` values and schema example arrays), `bindings`
+/// (untyped protocol maps), `default`/`const`/`enum`, and `x-*` are
+/// skipped; keyed maps (`channels`, `operations`, `servers`, `messages`,
+/// `parameters`, `variables`, `properties`, `patternProperties`,
+/// `definitions`, `$defs`, `dependencies`, and `/components/*`) are
+/// descended into regardless of key name.
+pub(crate) fn asyncapi_reference_restrictions(raw: &Value, uri: &Url, out: &mut Vec<Diagnostic>) {
+    walk_asyncapi(
+        raw,
+        String::new(),
+        AsyncApiWalkContext::Normal,
+        &mut |object, pointer| {
+            check_ref_and_id(object, pointer, uri, out);
+        },
+    );
+}
+
+fn check_ref_and_id(
+    object: &serde_json::Map<String, Value>,
+    pointer: &str,
+    uri: &Url,
+    out: &mut Vec<Diagnostic>,
+) {
+    if let Some(Value::String(reference)) = object.get("$ref") {
+        let mut at = pointer.to_owned();
+        push_token(&mut at, "$ref");
+        let kind = if reference.starts_with("#/") || reference == "#" {
+            None
+        } else if let Some(anchor) = reference.strip_prefix('#') {
+            Some((
+                DiagnosticKind::AnchorReference {
+                    reference: reference.clone(),
+                },
+                format!(
+                    "`$ref: {reference}` names the plain anchor `{anchor}` rather than a JSON Pointer; anchors are not resolved yet, so this schema is not generated"
+                ),
+            ))
+        } else {
+            Some((
+                DiagnosticKind::ExternalReference {
+                    reference: reference.clone(),
+                },
+                format!(
+                    "`$ref: {reference}` points outside the document; external references are not resolved yet, so this schema is not generated"
+                ),
+            ))
+        };
+        if let Some((kind, message)) = kind {
+            out.push(Diagnostic {
+                severity: Severity::Error,
+                kind,
+                schema_id: SchemaId::new(uri.clone(), pointer.to_owned()),
+                pointer: at,
+                message,
+            });
+        }
+    }
+    if let Some(Value::String(id)) = object.get("$id")
+        && !pointer.is_empty()
+    {
+        let mut at = pointer.to_owned();
+        push_token(&mut at, "$id");
+        out.push(Diagnostic {
+            severity: Severity::Error,
+            kind: DiagnosticKind::IdRebasing { id: id.clone() },
+            schema_id: SchemaId::new(uri.clone(), pointer.to_owned()),
+            pointer: at,
+            message: format!(
+                "`$id: {id}` re-bases the references beneath it; `$id` scopes are not tracked yet, so this schema is not generated"
+            ),
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsyncApiWalkContext {
+    Normal,
+    KeyedMap,
+}
+
+fn walk_asyncapi(
+    value: &Value,
+    pointer: String,
+    ctx: AsyncApiWalkContext,
+    visit: &mut dyn FnMut(&serde_json::Map<String, Value>, &String),
+) {
+    match value {
+        Value::Object(object) => {
+            if ctx != AsyncApiWalkContext::KeyedMap {
+                visit(object, &pointer);
+            }
+            for (key, child) in object {
+                let next_ctx = match ctx {
+                    AsyncApiWalkContext::KeyedMap => AsyncApiWalkContext::Normal,
+                    AsyncApiWalkContext::Normal => {
+                        if key.starts_with("x-")
+                            || matches!(
+                                key.as_str(),
+                                "example" | "examples" | "default" | "const" | "enum" | "bindings"
+                            )
+                            || (pointer == "/components"
+                                && matches!(
+                                    key.as_str(),
+                                    "serverBindings"
+                                        | "channelBindings"
+                                        | "operationBindings"
+                                        | "messageBindings"
+                                ))
+                        {
+                            continue;
+                        }
+                        if matches!(
+                            key.as_str(),
+                            "properties"
+                                | "patternProperties"
+                                | "$defs"
+                                | "definitions"
+                                | "dependentSchemas"
+                                | "dependencies"
+                                | "channels"
+                                | "operations"
+                                | "servers"
+                                | "messages"
+                                | "parameters"
+                                | "variables"
+                        ) || (pointer == "/components"
+                            && matches!(
+                                key.as_str(),
+                                "schemas"
+                                    | "servers"
+                                    | "channels"
+                                    | "operations"
+                                    | "messages"
+                                    | "securitySchemes"
+                                    | "serverVariables"
+                                    | "parameters"
+                                    | "correlationIds"
+                                    | "replies"
+                                    | "replyAddresses"
+                                    | "externalDocs"
+                                    | "tags"
+                                    | "operationTraits"
+                                    | "messageTraits"
+                            ))
+                        {
+                            AsyncApiWalkContext::KeyedMap
+                        } else {
+                            AsyncApiWalkContext::Normal
+                        }
+                    }
+                };
+                let mut next = pointer.clone();
+                push_token(&mut next, key);
+                walk_asyncapi(child, next, next_ctx, visit);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                let mut next = pointer.clone();
+                push_token(&mut next, &i.to_string());
+                walk_asyncapi(item, next, AsyncApiWalkContext::Normal, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Report every reference the first release does not resolve.
 ///
 /// Only a JSON Pointer into this document — `#/components/schemas/Pet`
@@ -49,55 +221,7 @@ pub(crate) fn reference_restrictions(raw: &Value, uri: &Url, out: &mut Vec<Diagn
         WalkContext::Normal,
         is_v2,
         &mut |object, pointer| {
-            if let Some(Value::String(reference)) = object.get("$ref") {
-                let mut at = pointer.clone();
-                push_token(&mut at, "$ref");
-                let kind = if reference.starts_with("#/") || reference == "#" {
-                    None
-                } else if let Some(anchor) = reference.strip_prefix('#') {
-                    Some((
-                        DiagnosticKind::AnchorReference {
-                            reference: reference.clone(),
-                        },
-                        format!(
-                            "`$ref: {reference}` names the plain anchor `{anchor}` rather than a JSON Pointer; anchors are not resolved yet, so this schema is not generated"
-                        ),
-                    ))
-                } else {
-                    Some((
-                        DiagnosticKind::ExternalReference {
-                            reference: reference.clone(),
-                        },
-                        format!(
-                            "`$ref: {reference}` points outside the document; external references are not resolved yet, so this schema is not generated"
-                        ),
-                    ))
-                };
-                if let Some((kind, message)) = kind {
-                    out.push(Diagnostic {
-                        severity: Severity::Error,
-                        kind,
-                        schema_id: SchemaId::new(uri.clone(), pointer.clone()),
-                        pointer: at,
-                        message,
-                    });
-                }
-            }
-            if let Some(Value::String(id)) = object.get("$id")
-                && !pointer.is_empty()
-            {
-                let mut at = pointer.clone();
-                push_token(&mut at, "$id");
-                out.push(Diagnostic {
-                severity: Severity::Error,
-                kind: DiagnosticKind::IdRebasing { id: id.clone() },
-                schema_id: SchemaId::new(uri.clone(), pointer.clone()),
-                pointer: at,
-                message: format!(
-                    "`$id: {id}` re-bases the references beneath it; `$id` scopes are not tracked yet, so this schema is not generated"
-                ),
-            });
-            }
+            check_ref_and_id(object, pointer, uri, out);
         },
     );
 }
@@ -378,5 +502,56 @@ mod tests {
         reference_restrictions(&v2_raw, &uri(), &mut v2_out);
         v2_losses(&v2_raw, &uri(), &mut v2_out);
         assert!(v2_out.is_empty(), "{v2_out:?}");
+    }
+
+    #[test]
+    fn asyncapi_reference_restrictions_skips_bindings_and_examples_but_walks_keyed_maps() {
+        let raw = json!({
+            "asyncapi": "3.1.0",
+            "info": { "title": "A", "version": "1.0.0" },
+            "x-ext": { "$ref": "ignored.json#/Ext", "$id": "https://example.com/ext" },
+            "components": {
+                "messageBindings": {
+                    "kafka": { "$ref": "ignored.json#/Binding", "$id": "https://example.com/b" }
+                },
+                "serverBindings": {
+                    "mqtt": { "$ref": "ignored.json#/ServerBinding" }
+                },
+                "schemas": {
+                    "default": {
+                        "properties": {
+                            "example": { "$ref": "#PlainAnchor" },
+                            "bindings": { "$ref": "https://example.com/ext.json#/X" }
+                        },
+                        "default": { "$ref": "ignored.json#/Default" },
+                        "examples": [{ "$id": "https://example.com/ignored-ex" }]
+                    }
+                },
+                "messages": {
+                    "m": {
+                        "bindings": { "kafka": { "$ref": "ignored.json#/MsgBinding" } },
+                        "examples": [{ "payload": { "$ref": "ignored.json#/MsgEx" } }]
+                    }
+                }
+            }
+        });
+        let mut out = Vec::new();
+        asyncapi_reference_restrictions(&raw, &uri(), &mut out);
+        let pointers: Vec<&str> = out.iter().map(|d| d.pointer.as_str()).collect();
+        assert_eq!(
+            pointers,
+            [
+                "/components/schemas/default/properties/bindings/$ref",
+                "/components/schemas/default/properties/example/$ref",
+            ]
+        );
+        assert!(matches!(
+            &out[0].kind,
+            DiagnosticKind::ExternalReference { reference } if reference == "https://example.com/ext.json#/X"
+        ));
+        assert!(matches!(
+            &out[1].kind,
+            DiagnosticKind::AnchorReference { reference } if reference == "#PlainAnchor"
+        ));
     }
 }

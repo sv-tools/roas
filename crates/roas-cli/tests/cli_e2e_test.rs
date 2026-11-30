@@ -538,6 +538,205 @@ fn asyncapi_validate_and_convert_work_end_to_end() {
     );
     let converted: Value = serde_json::from_str(&stdout_str(&out)).expect("valid JSON stdout");
     assert_eq!(converted["asyncapi"], "3.0.0");
+
+    // `asyncapi generate` (Rust + Go + --validate + --check clean & drift)
+    let doc_v3_1 = dir.write(
+        "streetlights.json",
+        &json!({
+            "asyncapi": "3.1.0",
+            "info": { "title": "Streetlights", "version": "1.0.0" },
+            "channels": {
+                "lightMeasured": {
+                    "address": "lighting/measured",
+                    "messages": {
+                        "lightMeasured": {
+                            "payload": { "$ref": "#/components/schemas/Measurement" },
+                            "headers": {
+                                "type": "object",
+                                "required": ["correlationId"],
+                                "properties": {
+                                    "correlationId": { "type": "string", "minLength": 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Measurement": {
+                        "type": "object",
+                        "required": ["lumens"],
+                        "properties": {
+                            "lumens": { "type": "integer", "format": "int32", "minimum": 0 }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let out_rs = dir.path().join("gen-rs");
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--validate",
+        "--out",
+        out_rs.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate rust failed: {}",
+        stderr_str(&out)
+    );
+    let generated_rs = fs::read_to_string(out_rs.join("streetlights.rs")).expect("streetlights.rs");
+    assert!(
+        generated_rs.contains("pub struct Measurement"),
+        "{generated_rs}"
+    );
+    assert!(
+        generated_rs.contains("pub struct LightMeasuredHeaders"),
+        "{generated_rs}"
+    );
+
+    // `--check` succeeds while up to date
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--validate",
+        "--check",
+        "--out",
+        out_rs.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate --check (clean) failed: {}",
+        stderr_str(&out)
+    );
+
+    // `--check` fails on drift
+    fs::write(out_rs.join("streetlights.rs"), "// drifted\n").expect("drift file");
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--validate",
+        "--check",
+        "--out",
+        out_rs.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "asyncapi generate --check must fail on drift"
+    );
+
+    // `--print-context` prints JSON to stdout
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--print-context",
+        "--out",
+        out_rs.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate --print-context failed: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("Measurement"));
+
+    // `--dump-rendered` writes rendered files into a separate directory
+    let rendered_dir = dir.path().join("rendered");
+    fs::create_dir_all(&rendered_dir).expect("mkdir rendered");
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--dump-rendered",
+        rendered_dir.to_str().unwrap(),
+        "--out",
+        out_rs.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate --dump-rendered failed: {}",
+        stderr_str(&out)
+    );
+    assert!(rendered_dir.join("streetlights.rs").exists());
+
+    // `--ignore unknown-fields` lets a doc with an unknown top-level key generate
+    let with_unknown = dir.write(
+        "unknown.json",
+        &json!({
+            "asyncapi": "3.1.0",
+            "info": { "title": "U", "version": "1.0.0" },
+            "extraKey": true,
+            "components": {
+                "schemas": {
+                    "Item": { "type": "object", "properties": { "id": { "type": "string" } } }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let out_unk = dir.path().join("gen-unk");
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--out",
+        out_unk.to_str().unwrap(),
+        with_unknown.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "unknown key must fail without --ignore"
+    );
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--ignore",
+        "unknown-fields",
+        "--out",
+        out_unk.to_str().unwrap(),
+        with_unknown.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate --ignore unknown-fields failed: {}",
+        stderr_str(&out)
+    );
+
+    // Invalid `--label` fails cleanly
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--label",
+        "bad/label",
+        "--out",
+        out_unk.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "invalid label must fail");
 }
 
 #[test]
@@ -573,6 +772,7 @@ fn completions_zsh_and_manpages_work_end_to_end() {
         "roas-arazzo-list.1",
         "roas-asyncapi.1",
         "roas-asyncapi-convert.1",
+        "roas-asyncapi-generate.1",
         "roas-completions.1",
         "roas-manpages.1",
     ] {

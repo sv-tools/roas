@@ -1686,6 +1686,7 @@ impl<'a> Lowerer<'a> {
                 {
                     c == &value
                 }
+                (Some(Value::String(c)), Kind::Any) if tag.unsupported.is_empty() => c == &value,
                 _ => false,
             };
             if !pinned || !values.insert(value.clone()) {

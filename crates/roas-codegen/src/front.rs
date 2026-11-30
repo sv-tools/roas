@@ -541,25 +541,7 @@ impl Translator<'_> {
     /// `type: string` asserts nothing.
     fn names(&self, pointer: &str) -> Option<Box<Constraints>> {
         let source = (self.source_pointer)(&source_of(pointer));
-        let object = match self.raw.pointer(&source)? {
-            Value::Bool(true) => return Some(Box::default()),
-            Value::Object(object) => object,
-            _ => return None,
-        };
-        let mut names = Constraints::default();
-        for (key, value) in object {
-            match key.as_str() {
-                "type" if value == "string" => {}
-                "minLength" => names.min_length = Some(value.as_u64()?),
-                "maxLength" => names.max_length = Some(value.as_u64()?),
-                "pattern" => names.pattern = Some(value.as_str()?.to_owned()),
-                "title" | "description" | "$comment" | "examples" | "example" | "deprecated"
-                | "readOnly" | "writeOnly" => {}
-                key if key.starts_with("x-") => {}
-                _ => return None,
-            }
-        }
-        Some(Box::new(names))
+        names_from_value(self.raw.pointer(&source)?)
     }
 
     /// The keywords the 3.0 source wrote on this schema that its model
@@ -623,44 +605,14 @@ impl Translator<'_> {
                 front.unsupported.push(keyword);
             }
         }
-        // A number's `enum` and `const` are checked by generated validation.
-        match &front.kind {
-            Kind::Integer {
-                enum_values: Some(values),
-                ..
-            } => front.constraints.enum_numbers = Some(values.iter().map(|&n| n.into()).collect()),
-            Kind::Number {
-                enum_values: Some(values),
-                ..
-            } => front.constraints.enum_numbers = Some(values.clone()),
-            _ => {}
-        }
-        if let (Some(Value::Number(n)), Kind::Integer { .. } | Kind::Number { .. }) =
-            (&front.const_value, &front.kind)
-        {
-            front.constraints.const_number = Some(n.clone());
-        }
-        // A required member with no property of its own lands in the
-        // catch-all, where decoding does not ask for it.
-        let undeclared = matches!(
-            &front.kind,
-            Kind::Object { properties, required, .. }
-                if required.iter().any(|r| !properties.contains_key(r))
-        );
-        for (present, keyword) in [
-            (
-                front.const_value.is_some() && front.constraints.const_number.is_none(),
-                "const",
-            ),
-            (undeclared, "required"),
-        ] {
-            if present && !front.constraints.unenforced.contains(&keyword) {
-                front.constraints.unenforced.push(keyword);
-            }
-        }
-        front.constraints.items = items(&front);
-        front.constraints.unsupported = front.unsupported.clone();
+        finalize_front_schema(&mut front);
         front
+    }
+
+    /// Translate a single OpenAPI 3.2 `Schema` at `pointer` (used by AsyncAPI
+    /// `MultiFormatSchema` entries carrying an OpenAPI 3.0 schema normalized to 3.2).
+    pub(crate) fn translate_schema(&self, schema: &Schema, pointer: String) -> FrontSchema {
+        self.schema(schema, pointer)
     }
 
     fn schema_kind(&self, schema: &Schema, pointer: String) -> FrontSchema {
@@ -1283,7 +1235,73 @@ fn without_keywords(schema: &Schema, keywords: &[String]) -> Schema {
     schema
 }
 
-fn catch_all_keywords(
+pub(crate) fn names_from_value(value: &Value) -> Option<Box<Constraints>> {
+    let object = match value {
+        Value::Bool(true) => return Some(Box::default()),
+        Value::Object(object) => object,
+        _ => return None,
+    };
+    let mut names = Constraints::default();
+    for (key, value) in object {
+        match key.as_str() {
+            "type" if value == "string" => {}
+            "minLength" => names.min_length = Some(value.as_u64()?),
+            "maxLength" => names.max_length = Some(value.as_u64()?),
+            "pattern" => names.pattern = Some(value.as_str()?.to_owned()),
+            "title" | "description" | "$comment" | "examples" | "example" | "deprecated"
+            | "readOnly" | "writeOnly" => {}
+            key if key.starts_with("x-") => {}
+            _ => return None,
+        }
+    }
+    Some(Box::new(names))
+}
+
+/// Populate the derived constraint fields shared by OpenAPI and AsyncAPI
+/// front-end schemas: numeric `enum`/`const`, undeclared `required`
+/// properties, unenforced `const`, inline item/member constraints, and
+/// copied `unsupported` keywords.
+pub(crate) fn finalize_front_schema(front: &mut FrontSchema) {
+    // A number's `enum` and `const` are checked by generated validation.
+    match &front.kind {
+        Kind::Integer {
+            enum_values: Some(values),
+            ..
+        } => front.constraints.enum_numbers = Some(values.iter().map(|&n| n.into()).collect()),
+        Kind::Number {
+            enum_values: Some(values),
+            ..
+        } => front.constraints.enum_numbers = Some(values.clone()),
+        _ => {}
+    }
+    if let (Some(Value::Number(n)), Kind::Integer { .. } | Kind::Number { .. }) =
+        (&front.const_value, &front.kind)
+    {
+        front.constraints.const_number = Some(n.clone());
+    }
+    // A required member with no property of its own lands in the
+    // catch-all, where decoding does not ask for it.
+    let undeclared = matches!(
+        &front.kind,
+        Kind::Object { properties, required, .. }
+            if required.iter().any(|r| !properties.contains_key(r))
+    );
+    for (present, keyword) in [
+        (
+            front.const_value.is_some() && front.constraints.const_number.is_none(),
+            "const",
+        ),
+        (undeclared, "required"),
+    ] {
+        if present && !front.constraints.unenforced.contains(&keyword) {
+            front.constraints.unenforced.push(keyword);
+        }
+    }
+    front.constraints.items = items(front);
+    front.constraints.unsupported = front.unsupported.clone();
+}
+
+pub(crate) fn catch_all_keywords(
     extensions: &Option<BTreeMap<String, Value>>,
     keep: &mut BTreeMap<String, Value>,
 ) -> Vec<String> {
@@ -1350,7 +1368,7 @@ fn dialect_of(extensions: &Option<BTreeMap<String, Value>>) -> Option<String> {
 }
 
 /// Undo RFC 6901 escaping in one reference token.
-fn unescape(token: &str) -> String {
+pub(crate) fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 

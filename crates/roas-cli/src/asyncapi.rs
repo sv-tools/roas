@@ -1,10 +1,10 @@
-//! `roas asyncapi` subcommand group — validate and convert AsyncAPI
-//! documents (powered by the `roas-asyncapi` crate).
+//! `roas asyncapi` subcommand group — validate, convert, and generate types
+//! from AsyncAPI documents (powered by `roas-asyncapi` and `roas-codegen`).
 //!
 //! AsyncAPI describes event-driven APIs rather than transforming a
-//! spec, so, like [`crate::arazzo`], this group is `validate` and
-//! `convert` with no `apply`. The version is detected from the
-//! top-level `asyncapi` field.
+//! spec, so this group provides `validate`, `convert`, and `generate`
+//! with no `apply`. The version is detected from the top-level
+//! `asyncapi` field.
 //!
 //! Conversion differs from the other groups in one way that shows in
 //! the command: 2.6 → 3.0 is *lossy*. v3 reshaped the document — a
@@ -183,6 +183,8 @@ pub(crate) enum AsyncApiCommand {
     Validate(AsyncApiValidateArgs),
     /// Upconvert an AsyncAPI document to a newer version.
     Convert(AsyncApiConvertArgs),
+    /// Generate Rust or Go types from an AsyncAPI description.
+    Generate(crate::generate::AsyncApiGenerateArgs),
 }
 
 #[derive(clap::Args)]
@@ -244,6 +246,7 @@ pub(crate) fn run_asyncapi(cmd: AsyncApiCommand) -> Result<()> {
     match cmd {
         AsyncApiCommand::Validate(args) => run_asyncapi_validate(args),
         AsyncApiCommand::Convert(args) => run_asyncapi_convert(args),
+        AsyncApiCommand::Generate(args) => crate::generate::run_asyncapi_generate(args),
     }
 }
 
@@ -496,7 +499,9 @@ mod tests {
                     ValidationOptions::IgnoreUnknownFields,
                 ]
             ),
-            AsyncApiCommand::Convert(_) => panic!("expected validate"),
+            AsyncApiCommand::Convert(_) | AsyncApiCommand::Generate(_) => {
+                panic!("expected validate")
+            }
         }
     }
 
@@ -509,7 +514,40 @@ mod tests {
                 assert_eq!(a.to, AsyncApiVersion::V3_1);
                 assert!(!a.strict && !a.quiet, "both default to off");
             }
-            AsyncApiCommand::Validate(_) => panic!("expected convert"),
+            AsyncApiCommand::Validate(_) | AsyncApiCommand::Generate(_) => {
+                panic!("expected convert")
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_asyncapi_generate() {
+        let cli = TestCli::try_parse_from([
+            "roas",
+            "generate",
+            "--target",
+            "rust",
+            "--out",
+            "gen",
+            "--validate",
+            "--ignore",
+            "unknown-fields",
+            "events.yaml",
+        ])
+        .unwrap();
+        match cli.command {
+            AsyncApiCommand::Generate(a) => {
+                assert_eq!(a.target, Some(crate::generate::GenerateTarget::Rust));
+                assert_eq!(a.out, PathBuf::from("gen"));
+                assert!(a.validate);
+                assert_eq!(
+                    a.ignore,
+                    vec![crate::generate::AsyncApiIgnoreOption::UnknownFields]
+                );
+            }
+            AsyncApiCommand::Validate(_) | AsyncApiCommand::Convert(_) => {
+                panic!("expected generate")
+            }
         }
     }
 

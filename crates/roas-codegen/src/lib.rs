@@ -1,13 +1,10 @@
-//! Generate Rust and Go types from OpenAPI descriptions.
+//! Generate Rust and Go types from OpenAPI and AsyncAPI descriptions.
 //!
-//! The pipeline is: detect the version, parse the typed model, normalize
-//! everything to OpenAPI 3.2 while recording what that loses, validate,
-//! lower every schema to a representation where the hard decisions are
-//! already made, and render. [`SourceDocument::parse`] and [`validate`]
-//! turn bytes into a [`ValidatedSourceDocument`]; [`generate`] turns that
-//! and a [`Config`] into a [`Generation`]: files in memory, every
-//! diagnostic, and the dependency list the generated code needs, in Rust
-//! or in Go.
+//! For OpenAPI 2.0 / 3.0 / 3.1 / 3.2 descriptions, [`SourceDocument::parse`]
+//! and [`validate`] normalize to OpenAPI 3.2 and validate; [`generate`] turns
+//! that and a [`Config`] into a [`Generation`]. For AsyncAPI 2.6 / 3.0 / 3.1
+//! descriptions, see [`asyncapi`], which mirrors the same pipeline and shares
+//! every configuration, lowering, template, and writer primitive.
 //!
 //! ```no_run
 //! use roas_codegen::{
@@ -32,6 +29,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod asyncapi;
 mod checks;
 mod config;
 mod diagnostic;

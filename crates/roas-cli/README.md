@@ -303,14 +303,17 @@ The report goes to **stderr** and the workflow's outputs to **stdout**, so the o
 Work with [AsyncAPI](https://www.asyncapi.com/docs/reference/specification/v3.1.0) documents (2.6, 3.0 and 3.1). The version is auto-detected from the `asyncapi` field. AsyncAPI describes an event-driven API rather than transforming a spec, so there is no `apply`.
 
 ```shell
-roas asyncapi validate events.yaml               # parse + validate
-roas asyncapi convert --to v3_0 events26.yaml    # upconvert 2.6 → 3.0
-roas asyncapi convert --to v3_1 --strict e.json  # fail if anything is lost
-cat events.json | roas asyncapi validate         # document on stdin
+roas asyncapi validate events.yaml                               # parse + validate
+roas asyncapi convert --to v3_0 events26.yaml                    # upconvert 2.6 → 3.0
+roas asyncapi convert --to v3_1 --strict e.json                  # fail if anything is lost
+roas asyncapi generate --target rust --out src/gen events.yaml   # generate Rust types
+roas asyncapi generate --target go --validate --check --out gen events.yaml
+cat events.json | roas asyncapi validate                         # document on stdin
 ```
 
 - **`asyncapi validate`** — checks structure and cross-references: required / non-empty fields, unknown non-`x-` fields, server and channel wiring, operation and reply targets, message and schema references (every `$ref` is followed to what it names, and judged against the kind of object that position holds), and channel parameters against the address. `--check <CHECK>` adjusts one check — `empty-info-title`, `empty-info-version`, `unused-channel-parameter`, and `unknown-fields` relax one, `external-reference` adds one, requiring the document to be self-contained. `--print` echoes the parsed document.
 - **`asyncapi convert --to <v2_6|v3_0|v3_1>`** — upconverts a document; downconversion errors. 3.0 → 3.1 is the object model unchanged. **2.6 → 3.x is lossy**: v3 keys a channel by name and carries the address inside it, moves operations to a map of their own and states them from the application's point of view (`publish` → `receive`, `subscribe` → `send`), and gives a parameter no schema. The conversion invents the names v3 needs and reports every one of them, along with everything it could not carry, to stderr — stdout is the document alone, so a pipeline is unaffected. `--strict` turns any such note into a failure (nothing is written to stdout), and `--quiet` silences the report.
+- **`asyncapi generate --out <DIR> --target <rust|go>`** — generates Rust or Go types from AsyncAPI 2.6, 3.0, or 3.1 descriptions (`components.schemas` plus inline message `payload` and `headers` schemas, with `Message.traits` applied). Supports the same configuration, validation (`--validate`), manifest ownership, `--check`, `--strict`, `--allow-partial`, `--template-dir`, `--print-context`, `--dump-rendered`, and `--dump-scaffold` workflow as `openapi generate`. `--ignore <OPTION>` relaxes an AsyncAPI validation check before generating.
 
 ### `openapi preview`
 
