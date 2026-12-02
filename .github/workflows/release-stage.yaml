@@ -38,6 +38,12 @@ jobs:
 
   DraftRelease:
     needs: Checks
+    # For a publishable `roas-cli` tag, `AttachRoasCliBinaries` creates the
+    # single draft release atomically with all prebuilt tarballs attached.
+    # Creating an empty draft here and appending later fails once a repo has
+    # >100 releases (draft lookup in `action-gh-release` misses the first draft
+    # and creates a duplicate draft).
+    if: ${{ !(needs.Checks.outputs.tag-package == 'roas-cli' && contains(fromJSON(needs.Checks.outputs.publish), 'roas-cli')) }}
     runs-on: ubuntu-latest
     permissions:
       # `softprops/action-gh-release` calls the Releases API and needs
@@ -46,9 +52,8 @@ jobs:
       # else.
       contents: write
     steps:
-      # Mint (or update) a draft GitHub Release for the tag that
-      # triggered this run. For `roas-cli`, `AttachRoasCliBinaries`
-      # below appends the prebuilt tarballs to this same draft.
+      # Mint a draft GitHub Release for the non-`roas-cli` tag that
+      # triggered this run.
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
@@ -231,7 +236,6 @@ jobs:
   AttachRoasCliBinaries:
     needs:
       - Checks
-      - DraftRelease
       - RoasCliBuild
       - RoasCliExtras
       - DockerImageSmokeTest
@@ -301,7 +305,7 @@ jobs:
           subject-path: |
             artifacts/roas-${{ needs.Checks.outputs.tag-version }}-*.tar.gz
 
-      - name: Attach prebuilt binaries to draft Release
+      - name: Create draft Release with prebuilt binaries
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           # The cosign bundle rides along with the tarballs so consumers
@@ -312,7 +316,7 @@ jobs:
             artifacts/roas-${{ needs.Checks.outputs.tag-version }}-*.tar.gz
             artifacts/roas-${{ needs.Checks.outputs.tag-version }}-*.tar.gz.sha256
             artifacts/roas-${{ needs.Checks.outputs.tag-version }}-*.tar.gz.bundle
-          # Look up the existing draft minted by `DraftRelease` and
-          # append rather than create a second release.
+          # `DraftRelease` skips publishable `roas-cli` tags so this step
+          # mints the single draft release with every asset attached in one shot.
           draft: true
           make_latest: false
