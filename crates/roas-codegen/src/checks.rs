@@ -777,7 +777,12 @@ pub(crate) fn number_range(
                         *float32 = true;
                         *float = true;
                     }
-                    TypeKind::StringEnum(_) => {}
+                    TypeKind::StringEnum(_)
+                    | TypeKind::MessageEnvelope(_)
+                    | TypeKind::ChannelMessage(_)
+                    | TypeKind::ChannelParams(_)
+                    | TypeKind::ParamEnum(_)
+                    | TypeKind::ChannelAddress(_) => {}
                 }
                 for ty in inner {
                     walk(ir, ty, seen, int32, int64, float32, decimal, float);

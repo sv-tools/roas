@@ -1,0 +1,14 @@
+{% set p = t.channel_params %}// {{ p.template_const }} is the AsyncAPI channel address template for {{ t.name }}.
+const {{ p.template_const }} = {{ p.template_literal }}
+
+{% block doc %}{% for line in t.doc %}//{% if line %} {{ line }}{% endif %}
+{% endfor %}{% endblock %}type {{ t.name }} struct {
+{% block fields %}{% for f in t.fields %}{% for line in f.doc %}	//{% if line %} {{ line }}{% endif %}
+{% endfor %}	{{ f.name }} {{ f.ty }}
+{% endfor %}{% endblock %}}
+
+// Address formats the channel address by substituting parameter values into {{ p.template_const }}.
+func (v {{ t.name }}) Address() string {
+	return {{ p.address_expr }}
+}
+{% block trailing %}{% endblock %}

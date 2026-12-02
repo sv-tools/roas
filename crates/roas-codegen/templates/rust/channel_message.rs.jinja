@@ -1,0 +1,31 @@
+{% block doc %}{% for line in t.doc %}/// {{ line }}
+{% endfor %}{% endblock %}{% block derives %}#[derive({{ t.derives | join(", ") }})]
+{% endblock %}{% block attrs %}{% for a in t.attrs %}{{ a }}
+{% endfor %}{% endblock %}pub enum {{ t.name }} {
+{% block variants %}{% for v in t.variants %}{% for line in v.doc %}    /// {{ line }}
+{% endfor %}{% for a in v.attrs %}    {{ a }}
+{% endfor %}    {{ v.name }}({{ v.ty }}),
+{% endfor %}{% endblock %}}
+{% set ch = t.channel_message %}
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl {{ t.name }} {
+{% if ch.address_literal %}    /// Static AsyncAPI channel address.
+    pub const ADDRESS: &'static str = {{ ch.address_literal }};
+
+{% endif %}    /// Machine-friendly AsyncAPI name of the held message.
+    pub fn message_name(&self) -> &'static str {
+        match self {
+{% for v in t.variants %}            Self::{{ v.name }}(_) => {{ v.literal }},
+{% endfor %}        }
+    }
+}
+{% for f in ch.from_impls %}
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl From<{{ f.ty }}> for {{ t.name }} {
+    fn from(value: {{ f.ty }}) -> Self {
+        Self::{{ f.variant_name }}(value)
+    }
+}
+{% endfor %}{% block trailing %}{% endblock %}

@@ -228,6 +228,12 @@ pub(crate) struct AsyncApiGenerateArgs {
     #[arg(long)]
     pub(crate) validate: bool,
 
+    /// Emit pure in-memory message envelopes, channel message enums, and
+    /// channel address/parameter helpers alongside schema types. Overrides
+    /// `asyncapi.envelopes` in the configuration.
+    #[arg(long)]
+    pub(crate) envelopes: bool,
+
     /// Apply code-bearing extensions from the description (`x-rust-attrs`).
     /// Off by default: a description is often written by someone else.
     #[arg(long)]
@@ -330,6 +336,7 @@ struct CommonGenerate<'a> {
     target: Option<GenerateTarget>,
     label: Option<&'a str>,
     validate: bool,
+    envelopes: bool,
     allow_codegen_extensions: bool,
     strict: bool,
     allow_partial: bool,
@@ -815,6 +822,7 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
         target: args.target,
         label: args.label.as_deref(),
         validate: args.validate,
+        envelopes: false,
         allow_codegen_extensions: args.allow_codegen_extensions,
         strict: args.strict,
         allow_partial: args.allow_partial,
@@ -875,6 +883,7 @@ pub(crate) fn run_asyncapi_generate(mut args: AsyncApiGenerateArgs) -> Result<()
         target: args.target,
         label: args.label.as_deref(),
         validate: args.validate,
+        envelopes: args.envelopes,
         allow_codegen_extensions: args.allow_codegen_extensions,
         strict: args.strict,
         allow_partial: args.allow_partial,
@@ -908,6 +917,7 @@ fn finish_generate(
     flags.target = args.target.map(Target::from);
     flags.allow_codegen_extensions = args.allow_codegen_extensions.then_some(true);
     flags.validation = args.validate.then_some(true);
+    flags.asyncapi.envelopes = args.envelopes.then_some(true);
     if let Some(dir) = args.template_dir {
         flags.template_dir =
             Some(std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?);

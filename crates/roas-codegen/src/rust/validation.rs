@@ -904,7 +904,7 @@ pub(crate) fn body(
     // A branch that comes back to this holder with the same raw value would
     // never finish: it is decoded, not validated.
     let progressing = |ty: &TypeRef| generated(ty) && !checks::loops_back(ir, &def.id, ty);
-    if view.kind == "alias" {
+    if matches!(view.kind, "alias" | "channel_address") {
         return None;
     }
     let mut out = Vec::new();
@@ -1470,7 +1470,52 @@ pub(crate) fn body(
                 out.push("self.0.validate_into(pointer, report);".to_owned());
             }
         }
-        TypeKind::Extern => {}
+        TypeKind::MessageEnvelope(m) => {
+            if let Some(headers) = &m.headers
+                && generated(headers)
+            {
+                if matches!(headers, TypeRef::Nullable(_)) {
+                    out.push(
+                        "if let Some(v) = &self.headers { v.validate_into(&child_pointer(pointer, \"headers\"), report); }"
+                            .to_owned(),
+                    );
+                } else {
+                    out.push(
+                        "self.headers.validate_into(&child_pointer(pointer, \"headers\"), report);"
+                            .to_owned(),
+                    );
+                }
+            }
+            if let Some(payload) = &m.payload
+                && generated(payload)
+            {
+                if matches!(payload, TypeRef::Nullable(_)) {
+                    out.push(
+                        "if let Some(v) = &self.payload { v.validate_into(&child_pointer(pointer, \"payload\"), report); }"
+                            .to_owned(),
+                    );
+                } else {
+                    out.push(
+                        "self.payload.validate_into(&child_pointer(pointer, \"payload\"), report);"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        TypeKind::ChannelMessage(_) => {
+            let arms: Vec<String> = view
+                .variants
+                .iter()
+                .map(|v| format!("Self::{}(v) => v.validate_into(pointer, report),", v.name))
+                .collect();
+            if !arms.is_empty() {
+                out.push(format!("match self {{ {} }}", arms.join(" ")));
+            }
+        }
+        TypeKind::ChannelParams(_)
+        | TypeKind::ParamEnum(_)
+        | TypeKind::ChannelAddress(_)
+        | TypeKind::Extern => {}
     }
     // Every generated type counts its depth, and a raw holder its branches:
     // a raw holder decodes each projection afresh, so nothing else bounds

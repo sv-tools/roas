@@ -17,6 +17,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
+use super::envelopes::{EnvelopePlan, build_channel_plan, build_message_plan};
+
 /// Result of translating an AsyncAPI document into [`Front`].
 pub(crate) struct Translated {
     pub front: Front,
@@ -26,6 +28,9 @@ pub(crate) struct Translated {
     /// the normalized v3.1 pointer (e.g. v2.6 moved channels, trait headers,
     /// or unlowered subschemas).
     pub suppressed: Vec<SchemaId>,
+    /// Planned pure in-memory message envelopes, channel message enums, and
+    /// channel address/parameter helpers (populated when `collect_envelopes` is true).
+    pub envelopes: EnvelopePlan,
 }
 
 /// AsyncAPI-native / Draft-07 `$schema` dialect URIs that need no
@@ -121,6 +126,7 @@ pub(crate) struct AsyncApiTranslator<'a> {
     pub uri: &'a Url,
     pub raw: &'a Value,
     pub report_lost: bool,
+    pub collect_envelopes: bool,
 }
 
 impl AsyncApiTranslator<'_> {
@@ -128,6 +134,7 @@ impl AsyncApiTranslator<'_> {
         let mut components: BTreeMap<String, Slot> = BTreeMap::new();
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let mut suppressed: Vec<SchemaId> = Vec::new();
+        let mut envelopes = EnvelopePlan::default();
         // Track trait header components already synthesized so multiple
         // messages sharing an unmodified trait reuse one generated type.
         let mut trait_header_names: BTreeMap<String, String> = BTreeMap::new();
@@ -151,21 +158,43 @@ impl AsyncApiTranslator<'_> {
         // 2. Inline payloads & effective headers from `components.messages`.
         if let Some(comp) = &doc.components {
             for (msg_key, entry) in &comp.messages {
-                let RefOr::Item(message) = entry else {
-                    continue;
-                };
                 let mut base_pointer = String::from("/components/messages");
                 push_token(&mut base_pointer, msg_key);
-                self.collect_message(
-                    doc,
-                    message,
-                    msg_key,
-                    &base_pointer,
-                    &mut components,
-                    &mut trait_header_names,
-                    &mut diagnostics,
-                    &mut suppressed,
-                );
+                match entry {
+                    RefOr::Reference(r) => {
+                        if self.collect_envelopes
+                            && let Some(target) = r.reference.strip_prefix('#')
+                            && target.starts_with('/')
+                        {
+                            envelopes
+                                .message_aliases
+                                .insert(base_pointer, target.to_owned());
+                        }
+                    }
+                    RefOr::Item(message) => {
+                        let (payload_comp, headers_comp) = self.collect_message(
+                            doc,
+                            message,
+                            msg_key,
+                            &base_pointer,
+                            &mut components,
+                            &mut trait_header_names,
+                            &mut diagnostics,
+                            &mut suppressed,
+                        );
+                        if self.collect_envelopes {
+                            envelopes.messages.push(build_message_plan(
+                                doc,
+                                message,
+                                msg_key,
+                                msg_key,
+                                base_pointer,
+                                payload_comp,
+                                headers_comp,
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -200,7 +229,13 @@ impl AsyncApiTranslator<'_> {
                 &mut trait_header_names,
                 &mut diagnostics,
                 &mut suppressed,
+                &mut envelopes,
             );
+            if self.collect_envelopes {
+                envelopes
+                    .channels
+                    .push(build_channel_plan(doc, ch_key, channel, ch_pointer));
+            }
         }
         if let Some(comp) = &doc.components {
             for (ch_key, ch_entry) in &comp.channels {
@@ -219,7 +254,13 @@ impl AsyncApiTranslator<'_> {
                     &mut trait_header_names,
                     &mut diagnostics,
                     &mut suppressed,
+                    &mut envelopes,
                 );
+                if self.collect_envelopes {
+                    envelopes
+                        .channels
+                        .push(build_channel_plan(doc, ch_key, channel, ch_pointer));
+                }
             }
         }
 
@@ -227,6 +268,7 @@ impl AsyncApiTranslator<'_> {
             front: Front { components },
             diagnostics,
             suppressed,
+            envelopes,
         }
     }
 
@@ -242,31 +284,54 @@ impl AsyncApiTranslator<'_> {
         trait_header_names: &mut BTreeMap<String, String>,
         diagnostics: &mut Vec<Diagnostic>,
         suppressed: &mut Vec<SchemaId>,
+        envelopes: &mut EnvelopePlan,
     ) {
         for (msg_key, msg_entry) in &channel.messages {
-            let RefOr::Item(message) = msg_entry else {
-                continue;
-            };
-            let base_name = if key_counts.get(msg_key.as_str()).copied().unwrap_or(0) > 1
-                || components.contains_key(msg_key)
-            {
-                format!("{ch_key}_{msg_key}")
-            } else {
-                msg_key.clone()
-            };
             let mut msg_pointer = ch_pointer.to_owned();
             push_token(&mut msg_pointer, "messages");
             push_token(&mut msg_pointer, msg_key);
-            self.collect_message(
-                doc,
-                message,
-                &base_name,
-                &msg_pointer,
-                components,
-                trait_header_names,
-                diagnostics,
-                suppressed,
-            );
+            match msg_entry {
+                RefOr::Reference(r) => {
+                    if self.collect_envelopes
+                        && let Some(target) = r.reference.strip_prefix('#')
+                        && target.starts_with('/')
+                    {
+                        envelopes
+                            .message_aliases
+                            .insert(msg_pointer, target.to_owned());
+                    }
+                }
+                RefOr::Item(message) => {
+                    let base_name = if key_counts.get(msg_key.as_str()).copied().unwrap_or(0) > 1
+                        || components.contains_key(msg_key)
+                    {
+                        format!("{ch_key}_{msg_key}")
+                    } else {
+                        msg_key.clone()
+                    };
+                    let (payload_comp, headers_comp) = self.collect_message(
+                        doc,
+                        message,
+                        &base_name,
+                        &msg_pointer,
+                        components,
+                        trait_header_names,
+                        diagnostics,
+                        suppressed,
+                    );
+                    if self.collect_envelopes {
+                        envelopes.messages.push(build_message_plan(
+                            doc,
+                            message,
+                            &base_name,
+                            msg_key,
+                            msg_pointer,
+                            payload_comp,
+                            headers_comp,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -281,24 +346,36 @@ impl AsyncApiTranslator<'_> {
         trait_header_names: &mut BTreeMap<String, String>,
         diagnostics: &mut Vec<Diagnostic>,
         suppressed: &mut Vec<SchemaId>,
-    ) {
-        if let Some(payload) = &message.payload
-            && !is_local_component_schema_ref(payload)
-        {
-            let mut pointer = msg_pointer.to_owned();
-            push_token(&mut pointer, "payload");
-            let name = alloc_component_name(components, base_name, "Payload");
-            let slot =
-                self.translate_ref_or_any_schema(payload, pointer, None, diagnostics, suppressed);
-            components.insert(name, slot);
-        }
+    ) -> (Option<String>, Option<String>) {
+        let payload_component = if let Some(payload) = &message.payload {
+            if let Some(comp_name) = local_component_schema_name(payload) {
+                Some(comp_name)
+            } else {
+                let mut pointer = msg_pointer.to_owned();
+                push_token(&mut pointer, "payload");
+                let name = alloc_component_name(components, base_name, "Payload");
+                let slot = self.translate_ref_or_any_schema(
+                    payload,
+                    pointer,
+                    None,
+                    diagnostics,
+                    suppressed,
+                );
+                components.insert(name.clone(), slot);
+                Some(name)
+            }
+        } else {
+            None
+        };
 
-        match self.resolve_effective_headers(doc, message, msg_pointer) {
-            EffectiveHeaders::None => {}
+        let headers_component = match self.resolve_effective_headers(doc, message, msg_pointer) {
+            EffectiveHeaders::None => None,
             EffectiveHeaders::SingleTrait { trait_key, headers } => {
-                if !is_local_component_schema_ref(headers)
-                    && !trait_header_names.contains_key(&trait_key)
-                {
+                if let Some(comp_name) = local_component_schema_name(headers) {
+                    Some(comp_name)
+                } else if let Some(existing) = trait_header_names.get(&trait_key) {
+                    Some(existing.clone())
+                } else {
                     let mut pointer = String::from("/components/messageTraits");
                     push_token(&mut pointer, &trait_key);
                     push_token(&mut pointer, "headers");
@@ -316,14 +393,17 @@ impl AsyncApiTranslator<'_> {
                         suppressed,
                     );
                     components.insert(name.clone(), slot);
-                    trait_header_names.insert(trait_key, name);
+                    trait_header_names.insert(trait_key, name.clone());
+                    Some(name)
                 }
             }
             EffectiveHeaders::Direct {
                 headers,
                 raw_source,
             } => {
-                if !is_local_component_schema_ref(headers) {
+                if let Some(comp_name) = local_component_schema_name(headers) {
+                    Some(comp_name)
+                } else {
                     let mut pointer = msg_pointer.to_owned();
                     push_token(&mut pointer, "headers");
                     let candidate = format!("{base_name}Headers");
@@ -335,11 +415,14 @@ impl AsyncApiTranslator<'_> {
                         diagnostics,
                         suppressed,
                     );
-                    components.insert(name, slot);
+                    components.insert(name.clone(), slot);
+                    Some(name)
                 }
             }
             EffectiveHeaders::Merged { schema, raw_merged } => {
-                if !is_local_component_schema_ref(&schema) {
+                if let Some(comp_name) = local_component_schema_name(&schema) {
+                    Some(comp_name)
+                } else {
                     let mut pointer = msg_pointer.to_owned();
                     push_token(&mut pointer, "headers");
                     let candidate = format!("{base_name}Headers");
@@ -351,10 +434,13 @@ impl AsyncApiTranslator<'_> {
                         diagnostics,
                         suppressed,
                     );
-                    components.insert(name, slot);
+                    components.insert(name.clone(), slot);
+                    Some(name)
                 }
             }
-        }
+        };
+
+        (payload_component, headers_component)
     }
 
     fn id(&self, pointer: &str) -> SchemaId {
@@ -1661,14 +1747,15 @@ fn count_inline_messages<'a>(channel: &'a Channel, counts: &mut BTreeMap<&'a str
     }
 }
 
-fn is_local_component_schema_ref(slot: &RefOr<SchemaOrMultiFormat>) -> bool {
-    matches!(
-        slot,
-        RefOr::Reference(r)
-            if r.reference
-                .strip_prefix("#/components/schemas/")
-                .is_some_and(|name| !name.is_empty() && !name.contains('/'))
-    )
+fn local_component_schema_name(slot: &RefOr<SchemaOrMultiFormat>) -> Option<String> {
+    let RefOr::Reference(r) = slot else {
+        return None;
+    };
+    let name = r.reference.strip_prefix("#/components/schemas/")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(unescape(name))
 }
 
 fn alloc_component_name(
@@ -1720,7 +1807,7 @@ enum EffectiveHeaders<'a> {
     },
 }
 
-fn resolve_message_trait<'a>(
+pub(super) fn resolve_message_trait<'a>(
     doc: &'a Document,
     entry: &'a RefOr<MessageTrait>,
 ) -> Option<(Option<String>, &'a MessageTrait)> {

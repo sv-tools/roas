@@ -9,7 +9,11 @@
 //!
 //! Types are collected from `components.schemas` as well as inline message
 //! `payload` and `headers` schemas on `components.messages` and channel
-//! messages (with `Message.traits` applied).
+//! messages (with `Message.traits` applied). When `config.asyncapi.envelopes`
+//! is enabled, pure in-memory message envelopes (`<Msg>Message`), channel
+//! message enums (`<Channel>ChannelMessage`), and channel address/parameter
+//! helpers (`<Channel>Params`, parameter enums, and static address constants)
+//! are emitted alongside the schema types.
 //!
 //! ```no_run
 //! use roas_codegen::asyncapi::{
@@ -35,6 +39,7 @@
 //! # Ok(()) }
 //! ```
 
+mod envelopes;
 mod front;
 mod source;
 mod validate;
@@ -60,10 +65,11 @@ fn prepare(
         uri: document.uri(),
         raw: document.raw(),
         report_lost: config.validation,
+        collect_envelopes: config.asyncapi.envelopes,
     }
     .translate(document.spec());
     diagnostics.extend(translated.diagnostics);
-    Ok(prepare_from_front(
+    let mut prepared = prepare_from_front(
         &translated.front,
         document.uri(),
         config,
@@ -71,7 +77,18 @@ fn prepare(
         &translated.suppressed,
         |p| p.to_owned(),
         |_| {},
-    ))
+    );
+    if config.asyncapi.envelopes
+        && let Some(ir) = prepared.ir.as_mut()
+    {
+        envelopes::attach_envelopes(
+            ir,
+            &translated.envelopes,
+            document.uri(),
+            &mut prepared.diagnostics,
+        );
+    }
+    Ok(prepared)
 }
 
 /// Generate Rust or Go types from a validated AsyncAPI description.

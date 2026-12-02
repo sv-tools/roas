@@ -1,0 +1,17 @@
+{% block doc %}{% for line in t.doc %}/// {{ line }}
+{% endfor %}{% endblock %}{% block derives %}#[derive({{ t.derives | join(", ") }})]
+{% endblock %}{% block attrs %}{% for a in t.attrs %}{{ a }}
+{% endfor %}{% endblock %}pub struct {{ t.name }} {
+{% block fields %}{% for f in t.fields %}{% include "rust/field.rs.jinja" %}{% endfor %}{% endblock %}}
+{% set env = t.message_envelope %}
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl {{ t.name }} {
+    /// Machine-friendly AsyncAPI message name.
+    pub const MESSAGE_NAME: &'static str = {{ env.message_name_literal }};
+{% if env.content_type_literal %}    /// Effective AsyncAPI payload content type.
+    pub const CONTENT_TYPE: &'static str = {{ env.content_type_literal }};
+{% endif %}{% if env.correlation_id_literal %}    /// AsyncAPI correlation ID runtime expression location.
+    pub const CORRELATION_ID_LOCATION: &'static str = {{ env.correlation_id_literal }};
+{% endif %}}
+{% block trailing %}{% endblock %}

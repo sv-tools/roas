@@ -2523,3 +2523,278 @@ fn generated_go_exact_numbers_compile_and_behave_file_per_type() {
         "exact numbers behave",
     );
 }
+
+const ASYNCAPI_ENVELOPES_SPEC: &str = r##"{
+  "asyncapi": "3.1.0",
+  "info": { "title": "Envelopes", "version": "1.0.0" },
+  "defaultContentType": "application/json",
+  "channels": {
+    "lightMeasured": {
+      "address": "light/{zone}/{streetlightId}/measured",
+      "parameters": {
+        "zone": { "$ref": "#/components/parameters/Zone" },
+        "streetlightId": { "default": "lamp-1" }
+      },
+      "messages": {
+        "measured": { "$ref": "#/components/messages/LightMeasured" }
+      }
+    },
+    "userEvents": {
+      "address": "user/events",
+      "messages": {
+        "signedUp": { "$ref": "#/components/messages/UserSignedUp" },
+        "heartbeat": { "name": "user.heartbeat" }
+      }
+    },
+    "health": {
+      "address": "system/health"
+    }
+  },
+  "components": {
+    "parameters": {
+      "Zone": { "enum": ["north", "south"], "default": "north" }
+    },
+    "correlationIds": {
+      "Trace": { "location": "$message.header#/correlationId" }
+    },
+    "messageTraits": {
+      "Traced": {
+        "contentType": "application/cloudevents+json",
+        "correlationId": { "$ref": "#/components/correlationIds/Trace" },
+        "headers": {
+          "type": "object",
+          "required": ["correlationId"],
+          "properties": {
+            "correlationId": { "type": "string", "minLength": 2 }
+          }
+        }
+      }
+    },
+    "messages": {
+      "LightMeasured": {
+        "name": "light.measured",
+        "traits": [{ "$ref": "#/components/messageTraits/Traced" }],
+        "payload": { "$ref": "#/components/schemas/Measurement" }
+      },
+      "UserSignedUp": {
+        "payload": { "$ref": "#/components/schemas/User" }
+      }
+    },
+    "schemas": {
+      "Measurement": {
+        "type": "object",
+        "required": ["lumens"],
+        "properties": {
+          "lumens": { "type": "integer", "format": "int32", "minimum": 0 }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3 }
+        }
+      }
+    }
+  }
+}"##;
+
+fn asyncapi_envelopes_generation(target: Target, layout: Layout) -> roas_codegen::Generation {
+    let uri = Url::parse("file:///envelopes.json").unwrap();
+    let doc = roas_codegen::asyncapi::AsyncApiDocument::parse(
+        Input::Json(ASYNCAPI_ENVELOPES_SPEC.as_bytes().to_vec()),
+        uri,
+    )
+    .unwrap();
+    let doc = roas_codegen::asyncapi::validate(doc, roas_codegen::asyncapi::generation_options())
+        .unwrap();
+    let mut cfg = ConfigFile::default();
+    cfg.target = Some(target);
+    cfg.layout = Some(layout);
+    cfg.validation = Some(true);
+    cfg.asyncapi.envelopes = Some(true);
+    let config = cfg.build().unwrap();
+    let generation = roas_codegen::asyncapi::generate(&doc, &config).unwrap();
+    assert!(
+        !generation.has_errors(),
+        "unexpected errors: {:?}",
+        generation.diagnostics
+    );
+    generation
+}
+
+const RUST_ASYNCAPI_ENVELOPES_MAIN: &str = r##"
+#[allow(dead_code)]
+mod types;
+use types::*;
+
+fn main() {
+    // Channel params: template, defaults, Display/as_str, and address formatting.
+    assert_eq!(LightMeasuredParams::TEMPLATE, "light/{zone}/{streetlightId}/measured");
+    let defaults = LightMeasuredParams::default();
+    assert_eq!(defaults.address(), "light/north/lamp-1/measured");
+    let custom = LightMeasuredParams {
+        zone: Zone::South,
+        streetlight_id: "lamp-42".into(),
+    };
+    assert_eq!(custom.zone.to_string(), "south");
+    assert_eq!(custom.address(), "light/south/lamp-42/measured");
+    assert!(custom.validate().is_valid());
+    assert_eq!(HEALTH_ADDRESS, "system/health");
+
+    // Message envelope metadata & validation on headers (/headers) + payload (/payload).
+    assert_eq!(LightMeasuredMessage::MESSAGE_NAME, "light.measured");
+    assert_eq!(LightMeasuredMessage::CONTENT_TYPE, "application/cloudevents+json");
+    assert_eq!(LightMeasuredMessage::CORRELATION_ID_LOCATION, "$message.header#/correlationId");
+    assert_eq!(UserSignedUpMessage::CONTENT_TYPE, "application/json");
+
+    let valid_headers: TracedHeaders = serde_json::from_str(r#"{"correlationId":"ab"}"#).unwrap();
+    let valid_payload: Measurement = serde_json::from_str(r#"{"lumens":10}"#).unwrap();
+    let msg = LightMeasuredMessage {
+        headers: valid_headers,
+        payload: valid_payload,
+    };
+    assert!(msg.validate().is_valid());
+
+    // Channel enum From impl, message_name(), ADDRESS, and delegated validation.
+    let ch_msg: LightMeasuredChannelMessage = msg.into();
+    assert_eq!(ch_msg.message_name(), "light.measured");
+    assert!(ch_msg.validate().is_valid());
+
+    let bad_headers: TracedHeaders = serde_json::from_str(r#"{"correlationId":"x"}"#).unwrap();
+    let bad_payload: Measurement = serde_json::from_str(r#"{"lumens":-5}"#).unwrap();
+    let bad_ch = LightMeasuredChannelMessage::from(LightMeasuredMessage {
+        headers: bad_headers,
+        payload: bad_payload,
+    });
+    let report = bad_ch.validate();
+    assert!(!report.is_valid());
+    let pointers: Vec<&str> = report.violations().map(|f| f.pointer.as_str()).collect();
+    assert_eq!(pointers, vec!["/headers/correlationId", "/payload/lumens"]);
+
+    assert_eq!(UserEventsChannelMessage::ADDRESS, "user/events");
+    let hb = UserEventsChannelMessage::from(HeartbeatMessage {});
+    assert_eq!(hb.message_name(), "user.heartbeat");
+    assert!(hb.validate().is_valid());
+
+    println!("asyncapi envelopes behave");
+}
+"##;
+
+const GO_ASYNCAPI_ENVELOPES_MAIN: &str = r##"package main
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"generated/api"
+)
+
+func main() {
+	if api.LightMeasuredParamsTemplate != "light/{zone}/{streetlightId}/measured" {
+		panic(api.LightMeasuredParamsTemplate)
+	}
+	params := api.LightMeasuredParams{Zone: api.ZoneSouth, StreetlightId: "lamp-42"}
+	if got := params.Address(); got != "light/south/lamp-42/measured" {
+		panic(got)
+	}
+	if !params.Validate().IsValid() {
+		panic("valid params failed validation")
+	}
+	badParams := api.LightMeasuredParams{Zone: api.Zone("east"), StreetlightId: "lamp-42"}
+	if got := badParams.Validate().Violations(); len(got) != 1 || got[0].Pointer != "/zone" {
+		panic(fmt.Sprint(got))
+	}
+	if api.HealthAddress != "system/health" {
+		panic(api.HealthAddress)
+	}
+	if api.UserEventsChannelAddress != "user/events" {
+		panic(api.UserEventsChannelAddress)
+	}
+	if api.LightMeasuredMessageName != "light.measured" ||
+		api.LightMeasuredMessageContentType != "application/cloudevents+json" ||
+		api.LightMeasuredMessageCorrelationIdLocation != "$message.header#/correlationId" {
+		panic("metadata mismatch")
+	}
+
+	var hdr api.TracedHeaders
+	if err := json.Unmarshal([]byte(`{"correlationId":"ab"}`), &hdr); err != nil {
+		panic(err)
+	}
+	var pay api.Measurement
+	if err := json.Unmarshal([]byte(`{"lumens":10}`), &pay); err != nil {
+		panic(err)
+	}
+	msg := api.LightMeasuredMessage{Headers: hdr, Payload: pay}
+	ch := api.LightMeasuredChannelMessageFromMeasured(msg)
+	if ch.MessageName() != "light.measured" {
+		panic(ch.MessageName())
+	}
+	if got, ok := ch.AsMeasured(); !ok || got.Payload.Lumens != 10 {
+		panic("AsMeasured failed")
+	}
+	if !ch.Validate().IsValid() {
+		panic("valid channel message failed validation")
+	}
+
+	// Zero-initialized channel message fails validation.
+	var zero api.UserEventsChannelMessage
+	if zero.Validate().IsValid() {
+		panic("zero channel message should fail validation")
+	}
+
+	// Invalid headers & payload propagate through channel message validation.
+	var badHdr api.TracedHeaders
+	_ = json.Unmarshal([]byte(`{"correlationId":"x"}`), &badHdr)
+	var badPay api.Measurement
+	_ = json.Unmarshal([]byte(`{"lumens":-5}`), &badPay)
+	badCh := api.LightMeasuredChannelMessageFromMeasured(api.LightMeasuredMessage{Headers: badHdr, Payload: badPay})
+	violations := badCh.Validate().Violations()
+	if len(violations) != 2 || violations[0].Pointer != "/headers/correlationId" || violations[1].Pointer != "/payload/lumens" {
+		panic(fmt.Sprint(violations))
+	}
+
+	fmt.Println("asyncapi envelopes behave")
+}
+"##;
+
+#[test]
+fn generated_rust_asyncapi_envelopes_compile_and_behave() {
+    rust_case(
+        "rust-asyncapi-envelopes",
+        || asyncapi_envelopes_generation(Target::Rust, Layout::OneFilePerModule),
+        RUST_ASYNCAPI_ENVELOPES_MAIN,
+        "asyncapi envelopes behave",
+        true,
+    );
+}
+
+#[test]
+fn generated_rust_asyncapi_envelopes_compile_and_behave_file_per_type() {
+    rust_case(
+        "rust-asyncapi-envelopes-fpt",
+        || asyncapi_envelopes_generation(Target::Rust, Layout::FilePerType),
+        RUST_ASYNCAPI_ENVELOPES_MAIN,
+        "asyncapi envelopes behave",
+        true,
+    );
+}
+
+#[test]
+fn generated_go_asyncapi_envelopes_compile_and_behave() {
+    go_case(
+        "go-asyncapi-envelopes",
+        || asyncapi_envelopes_generation(Target::Go, Layout::OneFilePerModule),
+        GO_ASYNCAPI_ENVELOPES_MAIN,
+        "asyncapi envelopes behave",
+    );
+}
+
+#[test]
+fn generated_go_asyncapi_envelopes_compile_and_behave_file_per_type() {
+    go_case(
+        "go-asyncapi-envelopes-fpt",
+        || asyncapi_envelopes_generation(Target::Go, Layout::FilePerType),
+        GO_ASYNCAPI_ENVELOPES_MAIN,
+        "asyncapi envelopes behave",
+    );
+}

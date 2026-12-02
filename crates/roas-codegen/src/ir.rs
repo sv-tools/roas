@@ -263,6 +263,68 @@ pub(crate) struct OpenUnion {
     pub exclusive: bool,
 }
 
+/// A pure in-memory AsyncAPI message envelope pairing optional `headers`
+/// and `payload` schema types with message metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct MessageEnvelopeDef {
+    pub headers: Option<TypeRef>,
+    pub payload: Option<TypeRef>,
+    /// Effective machine-friendly message name (`message.name` or fallback key).
+    pub message_name: String,
+    /// Effective `contentType` (after traits, falling back to `defaultContentType`).
+    pub content_type: Option<String>,
+    /// Effective `correlationId.location` (after traits and local ref resolution).
+    pub correlation_id_location: Option<String>,
+}
+
+/// One message variant on an AsyncAPI channel message sum type.
+#[derive(Debug, Clone)]
+pub(crate) struct ChannelVariantDef {
+    /// Channel's message map key.
+    pub key: String,
+    /// Effective message name (`MESSAGE_NAME` on the wrapped message envelope).
+    pub message_name: String,
+    pub suggested_name: Vec<String>,
+    /// The [`TypeKind::MessageEnvelope`] type this variant wraps.
+    pub ty: SchemaId,
+}
+
+/// A pure in-memory AsyncAPI channel message sum type.
+#[derive(Debug, Clone)]
+pub(crate) struct ChannelMessageDef {
+    /// Static channel address (set only when the channel has a static
+    /// non-parameterized address).
+    pub address: Option<String>,
+    pub variants: Vec<ChannelVariantDef>,
+}
+
+/// One segment of a parameterized AsyncAPI channel address template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AddressSegment {
+    Literal(String),
+    /// Index into [`ChannelParamsDef::fields`].
+    Param(usize),
+}
+
+/// One parameter field of a parameterized AsyncAPI channel address.
+#[derive(Debug, Clone)]
+pub(crate) struct ChannelParamField {
+    pub raw_name: String,
+    pub description: Option<String>,
+    /// `None` for plain `String`/`string`; `Some(id)` for a [`TypeKind::ParamEnum`].
+    pub enum_ty: Option<SchemaId>,
+    pub default: Option<String>,
+}
+
+/// A pure in-memory AsyncAPI channel address parameter helper.
+#[derive(Debug, Clone)]
+pub(crate) struct ChannelParamsDef {
+    /// The raw address template, e.g. `"light/{streetlightId}/measured"`.
+    pub template: String,
+    pub segments: Vec<AddressSegment>,
+    pub fields: Vec<ChannelParamField>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum TypeKind {
     Struct(StructDef),
@@ -278,6 +340,16 @@ pub(crate) enum TypeKind {
     Alias(TypeRef),
     /// Provided by the user; not generated.
     Extern,
+    /// Pure in-memory AsyncAPI message envelope (`headers` + `payload` + metadata).
+    MessageEnvelope(MessageEnvelopeDef),
+    /// Pure in-memory AsyncAPI channel message sum type.
+    ChannelMessage(ChannelMessageDef),
+    /// Pure in-memory AsyncAPI channel address parameter struct.
+    ChannelParams(ChannelParamsDef),
+    /// Pure in-memory string enum for a constrained AsyncAPI channel parameter.
+    ParamEnum(Vec<String>),
+    /// Static address constant for a 0-message AsyncAPI channel.
+    ChannelAddress(String),
 }
 
 #[derive(Debug, Clone)]
@@ -466,10 +538,32 @@ impl Ir {
                     out.push(id.clone());
                 }
             }
+            TypeKind::MessageEnvelope(m) => {
+                if let Some(id) = m.headers.as_ref().and_then(TypeRef::direct_named) {
+                    out.push(id.clone());
+                }
+                if let Some(id) = m.payload.as_ref().and_then(TypeRef::direct_named) {
+                    out.push(id.clone());
+                }
+            }
+            TypeKind::ChannelMessage(c) => {
+                for variant in &c.variants {
+                    out.push(variant.ty.clone());
+                }
+            }
+            TypeKind::ChannelParams(p) => {
+                for field in &p.fields {
+                    if let Some(id) = &field.enum_ty {
+                        out.push(id.clone());
+                    }
+                }
+            }
             // Open holders keep raw JSON and project by value.
             TypeKind::UnionOpen(_)
             | TypeKind::ComposedOpen(_)
             | TypeKind::StringEnum(_)
+            | TypeKind::ParamEnum(_)
+            | TypeKind::ChannelAddress(_)
             | TypeKind::Extern => {}
         }
         out
@@ -512,7 +606,30 @@ impl Ir {
                 }
             }
             TypeKind::Newtype(ty) | TypeKind::Alias(ty) => ty.named(&mut out),
-            TypeKind::StringEnum(_) | TypeKind::Extern => {}
+            TypeKind::MessageEnvelope(m) => {
+                if let Some(ty) = &m.headers {
+                    ty.named(&mut out);
+                }
+                if let Some(ty) = &m.payload {
+                    ty.named(&mut out);
+                }
+            }
+            TypeKind::ChannelMessage(c) => {
+                for variant in &c.variants {
+                    out.push(variant.ty.clone());
+                }
+            }
+            TypeKind::ChannelParams(p) => {
+                for field in &p.fields {
+                    if let Some(id) = &field.enum_ty {
+                        out.push(id.clone());
+                    }
+                }
+            }
+            TypeKind::StringEnum(_)
+            | TypeKind::ParamEnum(_)
+            | TypeKind::ChannelAddress(_)
+            | TypeKind::Extern => {}
         }
         out
     }

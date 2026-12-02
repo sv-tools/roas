@@ -1084,3 +1084,637 @@ fn multi_format_exact_numbers_quoted_versions_and_typeless_const_one_of() {
         })
     ));
 }
+
+fn envelope_config(
+    target: Target,
+    validation: bool,
+    layout: roas_codegen::Layout,
+) -> roas_codegen::Config {
+    let mut cfg = ConfigFile::default();
+    cfg.target = Some(target);
+    cfg.validation = Some(validation);
+    cfg.layout = Some(layout);
+    cfg.asyncapi.envelopes = Some(true);
+    cfg.build().unwrap()
+}
+
+fn has_gofmt() -> bool {
+    std::process::Command::new("gofmt")
+        .arg("--help")
+        .output()
+        .is_ok()
+}
+
+#[test]
+fn envelopes_config_parses_and_merges() {
+    let base = ConfigFile::from_toml(
+        "target = \"rust\"\n[asyncapi]\nenvelopes = true\n",
+        std::path::Path::new("."),
+    )
+    .unwrap();
+    assert_eq!(base.asyncapi.envelopes, Some(true));
+    assert!(base.clone().build().unwrap().asyncapi.envelopes);
+
+    let mut override_off = ConfigFile::default();
+    override_off.asyncapi.envelopes = Some(false);
+    assert!(!base.merge(override_off).build().unwrap().asyncapi.envelopes);
+
+    // Default is off.
+    let mut default_cfg = ConfigFile::default();
+    default_cfg.target = Some(Target::Rust);
+    assert!(!default_cfg.build().unwrap().asyncapi.envelopes);
+}
+
+#[test]
+fn envelopes_are_opt_in_and_emit_messages_channels_and_params_for_rust_and_go() {
+    let doc = parse_and_validate(json!({
+        "asyncapi": "3.1.0",
+        "info": { "title": "Streetlights", "version": "1.0.0" },
+        "defaultContentType": "application/json",
+        "channels": {
+            "lightMeasured": {
+                "address": "light/{zone}/{streetlightId}/measured",
+                "title": "Light Measured Channel",
+                "description": "Reports lumen readings.",
+                "parameters": {
+                    "zone": { "$ref": "#/components/parameters/Zone" },
+                    "streetlightId": {
+                        "description": "Device identifier.",
+                        "default": "lamp-1"
+                    }
+                },
+                "messages": {
+                    "lightMeasured": { "$ref": "#/components/messages/LightMeasured" }
+                }
+            },
+            "userEvents": {
+                "address": "user/events",
+                "messages": {
+                    "signedUp": { "$ref": "#/components/messages/UserSignedUp" },
+                    "deleted": {
+                        "name": "user.deleted",
+                        "deprecated": true,
+                        "payload": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": { "id": { "type": "string", "minLength": 1 } }
+                        }
+                    },
+                    "heartbeat": {
+                        "name": "user.heartbeat",
+                        "summary": "Keepalive ping"
+                    }
+                }
+            },
+            "healthPing": {
+                "address": "health/ping",
+                "description": "Static address with no messages."
+            },
+            "dynamicReply": {
+                "address": null,
+                "messages": {
+                    "reply": {
+                        "headers": {
+                            "type": "object",
+                            "required": ["traceId"],
+                            "properties": { "traceId": { "type": "string" } }
+                        }
+                    }
+                }
+            },
+            "sharedRef": {
+                "$ref": "#/components/channels/SharedAudit"
+            }
+        },
+        "components": {
+            "parameters": {
+                "Zone": {
+                    "description": "Geographic zone.",
+                    "enum": ["north", "south"],
+                    "default": "north"
+                }
+            },
+            "correlationIds": {
+                "TraceCorr": {
+                    "location": "$message.header#/correlationId"
+                }
+            },
+            "messageTraits": {
+                "CommonTrait": {
+                    "contentType": "application/cloudevents+json",
+                    "correlationId": { "$ref": "#/components/correlationIds/TraceCorr" },
+                    "headers": {
+                        "type": "object",
+                        "required": ["correlationId"],
+                        "properties": {
+                            "correlationId": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }
+            },
+            "messages": {
+                "LightMeasured": {
+                    "name": "light.measured",
+                    "traits": [{ "$ref": "#/components/messageTraits/CommonTrait" }],
+                    "payload": { "$ref": "#/components/schemas/Measurement" }
+                },
+                "UserSignedUp": {
+                    "payload": { "$ref": "#/components/schemas/User" }
+                }
+            },
+            "channels": {
+                "SharedAudit": {
+                    "address": "audit/{zone}",
+                    "parameters": {
+                        "zone": { "$ref": "#/components/parameters/Zone" }
+                    },
+                    "messages": {
+                        "audit": { "$ref": "#/components/messages/UserSignedUp" }
+                    }
+                }
+            },
+            "schemas": {
+                "Measurement": {
+                    "type": "object",
+                    "required": ["lumens"],
+                    "properties": {
+                        "lumens": { "type": "integer", "format": "int32", "minimum": 0 }
+                    }
+                },
+                "User": {
+                    "type": "object",
+                    "required": ["email"],
+                    "properties": {
+                        "email": { "type": "string", "minLength": 3 }
+                    }
+                }
+            }
+        }
+    }));
+
+    // Off by default: schema-only output unchanged.
+    let off = generate(&doc, &rust_config(false)).unwrap();
+    let off_code = &off.files[0].contents;
+    assert!(off_code.contains("pub struct Measurement"), "{off_code}");
+    assert!(!off_code.contains("LightMeasuredMessage"), "{off_code}");
+    assert!(!off_code.contains("UserEventsChannelMessage"), "{off_code}");
+    assert!(!off_code.contains("LightMeasuredParams"), "{off_code}");
+
+    // On for Rust (with validation).
+    let rs = generate(
+        &doc,
+        &envelope_config(Target::Rust, true, roas_codegen::Layout::OneFilePerModule),
+    )
+    .unwrap();
+    assert!(!rs.has_errors(), "diags: {:?}", rs.diagnostics);
+    let code = &rs.files[0].contents;
+    // Message envelopes (both, payload-only, headers-only, empty) + metadata constants.
+    assert!(code.contains("pub struct LightMeasuredMessage"), "{code}");
+    assert!(code.contains("pub headers: CommonTraitHeaders"), "{code}");
+    assert!(code.contains("pub payload: Measurement"), "{code}");
+    assert!(
+        code.contains("pub const MESSAGE_NAME: &'static str = \"light.measured\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("pub const CONTENT_TYPE: &'static str = \"application/cloudevents+json\""),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "pub const CORRELATION_ID_LOCATION: &'static str = \"$message.header#/correlationId\""
+        ),
+        "{code}"
+    );
+    // Fallback to document defaultContentType and map key for UserSignedUp.
+    assert!(code.contains("pub struct UserSignedUpMessage"), "{code}");
+    assert!(
+        code.contains("pub const MESSAGE_NAME: &'static str = \"UserSignedUp\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("pub const CONTENT_TYPE: &'static str = \"application/json\""),
+        "{code}"
+    );
+    // Empty message & headers-only message & deprecated message.
+    assert!(code.contains("pub struct HeartbeatMessage"), "{code}");
+    assert!(code.contains("pub struct ReplyMessage"), "{code}");
+    assert!(code.contains("pub struct DeletedMessage"), "{code}");
+    // Pure in-memory: envelopes must NOT derive Serialize/Deserialize.
+    let env_section = code
+        .split("pub struct LightMeasuredMessage")
+        .next()
+        .unwrap()
+        .rsplit("///")
+        .next()
+        .unwrap();
+    assert!(!env_section.contains("Serialize"), "{env_section}");
+    // Channel message enums (1-variant, multi-variant, dynamic address, shared component channel).
+    assert!(
+        code.contains("pub enum LightMeasuredChannelMessage"),
+        "{code}"
+    );
+    assert!(code.contains("pub enum UserEventsChannelMessage"), "{code}");
+    assert!(
+        code.contains("pub const ADDRESS: &'static str = \"user/events\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("pub enum DynamicReplyChannelMessage"),
+        "{code}"
+    );
+    assert!(
+        code.contains("pub enum SharedAuditChannelMessage"),
+        "{code}"
+    );
+    // Static 0-message channel address const.
+    assert!(
+        code.contains("pub const HEALTH_PING_ADDRESS: &'static str = \"health/ping\""),
+        "{code}"
+    );
+    // Shared ParamEnum `Zone` emitted once and reused by both `LightMeasuredParams` & `SharedAuditParams`.
+    assert_eq!(code.matches("pub enum Zone").count(), 1, "{code}");
+    assert!(code.contains("pub struct LightMeasuredParams"), "{code}");
+    assert!(code.contains("pub struct SharedAuditParams"), "{code}");
+    assert!(
+        code.contains("impl Default for LightMeasuredParams"),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "pub const TEMPLATE: &'static str = \"light/{zone}/{streetlightId}/measured\""
+        ),
+        "{code}"
+    );
+    // Validation impls on envelopes.
+    assert!(
+        code.contains("impl Validate for LightMeasuredMessage"),
+        "{code}"
+    );
+    assert!(
+        code.contains("impl Validate for UserEventsChannelMessage"),
+        "{code}"
+    );
+    assert!(
+        code.contains("impl Validate for LightMeasuredParams"),
+        "{code}"
+    );
+
+    // On for Go (with validation, if gofmt is installed).
+    if has_gofmt() {
+        let go = generate(
+            &doc,
+            &envelope_config(Target::Go, true, roas_codegen::Layout::OneFilePerModule),
+        )
+        .unwrap();
+        assert!(!go.has_errors(), "diags: {:?}", go.diagnostics);
+        let gcode = &go.files[0].contents;
+        assert!(
+            gcode.contains("type LightMeasuredMessage struct"),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains("const LightMeasuredMessageName = \"light.measured\""),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains(
+                "const LightMeasuredMessageContentType = \"application/cloudevents+json\""
+            ),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains(
+                "const LightMeasuredMessageCorrelationIdLocation = \"$message.header#/correlationId\""
+            ),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains("type UserEventsChannelMessage struct"),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains("const UserEventsChannelAddress = \"user/events\""),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains("const HealthPingAddress = \"health/ping\""),
+            "{gcode}"
+        );
+        assert!(gcode.contains("type LightMeasuredParams struct"), "{gcode}");
+        assert!(gcode.contains("type Zone string"), "{gcode}");
+        assert!(
+            gcode.contains("func (v LightMeasuredParams) Address() string"),
+            "{gcode}"
+        );
+        assert!(
+            gcode.contains("func (v UserEventsChannelMessage) Validate()"),
+            "{gcode}"
+        );
+        assert!(gcode.contains("func (v Zone) Validate()"), "{gcode}");
+    }
+}
+
+#[test]
+fn channel_enum_prunes_suppressed_variants_and_handles_duplicate_refs() {
+    let doc = parse_and_validate(json!({
+        "asyncapi": "3.1.0",
+        "info": { "title": "EdgeCases", "version": "1.0.0" },
+        "channels": {
+            "mixedChannel": {
+                "address": "mixed/events",
+                "messages": {
+                    "good": { "$ref": "#/components/messages/Good" },
+                    "goodAgain": { "$ref": "#/components/messages/Good" },
+                    "broken": {
+                        "payload": {
+                            "schemaFormat": "application/vnd.apache.avro+json;version=1.9.0",
+                            "schema": { "type": "record", "name": "AvroRec", "fields": [] }
+                        }
+                    }
+                }
+            },
+            "allBroken": {
+                "address": "broken/only",
+                "messages": {
+                    "nope": {
+                        "payload": false
+                    }
+                }
+            }
+        },
+        "components": {
+            "messages": {
+                "Good": {
+                    "payload": {
+                        "type": "object",
+                        "required": ["ok"],
+                        "properties": { "ok": { "type": "boolean" } }
+                    }
+                }
+            }
+        }
+    }));
+
+    let rs = generate(
+        &doc,
+        &envelope_config(Target::Rust, true, roas_codegen::Layout::OneFilePerModule),
+    )
+    .unwrap();
+    assert!(rs.has_errors());
+    assert!(
+        rs.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning
+                && d.message.contains("omitted from the channel enum")),
+        "expected pruning warning, got: {:?}",
+        rs.diagnostics
+    );
+    let code = &rs.files[0].contents;
+    // Mixed channel keeps both `Good` and `GoodAgain` variants, drops `Broken`,
+    // and omits conflicting `From<GoodMessage>` impls because both variants share `GoodMessage`.
+    assert!(code.contains("pub enum MixedChannelMessage"), "{code}");
+    assert!(code.contains("Good(GoodMessage)"), "{code}");
+    assert!(code.contains("GoodAgain(GoodMessage)"), "{code}");
+    assert!(!code.contains("Broken("), "{code}");
+    assert!(
+        !code.contains("impl From<GoodMessage> for MixedChannelMessage"),
+        "{code}"
+    );
+    // All-broken channel suppresses its enum but preserves its static address constant.
+    assert!(!code.contains("AllBrokenChannelMessage"), "{code}");
+    assert!(
+        code.contains("pub const ALL_BROKEN_ADDRESS: &'static str = \"broken/only\""),
+        "{code}"
+    );
+}
+
+#[test]
+fn envelopes_support_file_per_type_and_scaffold_roundtrip() {
+    let doc = parse_and_validate(json!({
+        "asyncapi": "3.1.0",
+        "info": { "title": "Fpt", "version": "1.0.0" },
+        "channels": {
+            "orders": {
+                "address": "orders/{region}",
+                "parameters": {
+                    "region": { "enum": ["us", "eu"] }
+                },
+                "messages": {
+                    "created": {
+                        "payload": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": { "id": { "type": "string" } }
+                        }
+                    }
+                }
+            },
+            "status": {
+                "address": "system/status"
+            }
+        }
+    }));
+
+    // Scaffold without envelopes must exclude envelope templates.
+    let no_env_scaffold = roas_codegen::scaffold(&rust_config(false)).unwrap();
+    assert!(
+        !no_env_scaffold
+            .iter()
+            .any(|f| f.path.to_string_lossy().contains("message_envelope")),
+        "unexpected envelope template in default scaffold"
+    );
+
+    // Scaffold with envelopes includes envelope templates and renders identically.
+    let cfg = envelope_config(Target::Rust, true, roas_codegen::Layout::FilePerType);
+    let env_scaffold = roas_codegen::scaffold(&cfg).unwrap();
+    for expected in [
+        "rust/message_envelope.rs.jinja",
+        "rust/channel_message.rs.jinja",
+        "rust/channel_params.rs.jinja",
+        "rust/param_enum.rs.jinja",
+        "rust/channel_address.rs.jinja",
+    ] {
+        assert!(
+            env_scaffold
+                .iter()
+                .any(|f| f.path == std::path::Path::new(expected)),
+            "missing {expected} in scaffold"
+        );
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("roas-asyncapi-env-scaffold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for file in &env_scaffold {
+        let full = dir.join(&file.path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &file.contents).unwrap();
+    }
+
+    let baseline = generate(&doc, &cfg).unwrap();
+    assert!(
+        baseline.files.len() > 4,
+        "expected multiple files under file_per_type"
+    );
+    let mut with_tpl = cfg.clone();
+    with_tpl.template_dir = Some(dir.clone());
+    let overridden = generate(&doc, &with_tpl).unwrap();
+    assert_eq!(baseline.files, overridden.files);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn envelope_only_spec_emits_no_unused_serde_import_in_rust() {
+    let doc = parse_and_validate(json!({
+        "asyncapi": "3.1.0",
+        "info": { "title": "ParamsOnly", "version": "1.0.0" },
+        "channels": {
+            "ping": {
+                "address": "ping/{node}",
+                "parameters": { "node": { "default": "a" } }
+            },
+            "health": {
+                "address": "health"
+            }
+        }
+    }));
+
+    let rs = generate(
+        &doc,
+        &envelope_config(Target::Rust, false, roas_codegen::Layout::OneFilePerModule),
+    )
+    .unwrap();
+    assert!(!rs.has_errors());
+    assert!(
+        rs.dependencies.rust.is_empty(),
+        "{:?}",
+        rs.dependencies.rust
+    );
+    let code = &rs.files[0].contents;
+    assert!(!code.contains("use serde::"), "{code}");
+    assert!(code.contains("pub struct PingParams"), "{code}");
+    assert!(
+        code.contains("pub const HEALTH_ADDRESS: &'static str = \"health\""),
+        "{code}"
+    );
+}
+
+#[test]
+fn envelopes_handle_nullable_polymorphic_aliases_external_refs_and_go_file_per_type() {
+    let doc = parse_and_validate(json!({
+        "asyncapi": "3.1.0",
+        "info": { "title": "ComplexEnvelopes", "version": "1.0.0" },
+        "channels": {
+            "pets": {
+                "address": "pets/{tenant}/{tenant}/events",
+                "parameters": {
+                    "tenant": { "description": "Tenant ID" }
+                },
+                "messages": {
+                    "petAlias": { "$ref": "#/components/messages/PetAlias" },
+                    "nullable": {
+                        "name": "pet.nullable",
+                        "traits": [{
+                            "title": "Trait Title",
+                            "summary": "Trait Summary",
+                            "description": "Trait Desc",
+                            "deprecated": true,
+                            "name": "trait.name",
+                            "contentType": "application/json"
+                        }],
+                        "payload": { "$ref": "#/components/schemas/NullablePet" }
+                    },
+                    "ext": { "$ref": "https://example.com/other.yaml#/components/messages/Ext" }
+                }
+            }
+        },
+        "components": {
+            "messages": {
+                "PetAlias": { "$ref": "#/components/messages/PetEvent" },
+                "PetEvent": {
+                    "payload": { "$ref": "#/components/schemas/Pet" }
+                }
+            },
+            "schemas": {
+                "NullablePet": {
+                    "type": ["object", "null"],
+                    "required": ["name"],
+                    "properties": { "name": { "type": "string", "minLength": 1 } }
+                },
+                "Pet": {
+                    "type": "object",
+                    "discriminator": "kind",
+                    "required": ["kind"],
+                    "properties": { "kind": { "type": "string" } }
+                },
+                "Cat": {
+                    "allOf": [
+                        { "$ref": "#/components/schemas/Pet" },
+                        {
+                            "type": "object",
+                            "properties": { "lives": { "type": "integer", "format": "int32" } }
+                        }
+                    ]
+                }
+            }
+        }
+    }));
+
+    let rs = generate(
+        &doc,
+        &envelope_config(Target::Rust, true, roas_codegen::Layout::OneFilePerModule),
+    )
+    .unwrap();
+    // External channel message `$ref` warns and is omitted without failing generation.
+    assert!(
+        rs.diagnostics.iter().any(|d| matches!(
+            &d.kind,
+            DiagnosticKind::ExternalReference { reference }
+                if reference == "https://example.com/other.yaml#/components/messages/Ext"
+        )),
+        "expected external channel message ref warning: {:?}",
+        rs.diagnostics
+    );
+    let code = &rs.files[0].contents;
+    // Discriminator parent `Pet` becomes `PetUnion` on `PetEventMessage.payload`.
+    assert!(code.contains("pub payload: PetUnion"), "{code}");
+    // Nullable payload becomes `Option<NullablePet>` with `if let Some(v)` validation.
+    assert!(code.contains("pub payload: Option<NullablePet>"), "{code}");
+    assert!(code.contains("if let Some(v) = &self.payload"), "{code}");
+    // Message alias resolved cleanly to `PetEventMessage` in channel enum.
+    assert!(code.contains("PetAlias(PetEventMessage)"), "{code}");
+    // Repeated placeholder `{tenant}/{tenant}` uses one field twice.
+    assert!(
+        code.contains("format!(\"pets/{}/{}/events\", self.tenant, self.tenant)"),
+        "{code}"
+    );
+    // Trait metadata propagated (`#[deprecated]`, `Trait Title`, `Trait Summary`).
+    assert!(code.contains("#[deprecated]"), "{code}");
+
+    // Go FilePerType + validation also formats cleanly with gofmt.
+    if has_gofmt() {
+        let go = generate(
+            &doc,
+            &envelope_config(Target::Go, true, roas_codegen::Layout::FilePerType),
+        )
+        .unwrap();
+        assert!(
+            go.files.len() > 4,
+            "expected multiple Go files under file_per_type"
+        );
+        let joined: String = go
+            .files
+            .iter()
+            .map(|f| f.contents.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Payload *NullablePet"), "{joined}");
+        assert!(joined.contains("if v.Payload != nil"), "{joined}");
+        assert!(joined.contains("Payload PetUnion"), "{joined}");
+        assert!(
+            joined.contains("PetsChannelMessageFromPetAlias"),
+            "{joined}"
+        );
+    }
+}

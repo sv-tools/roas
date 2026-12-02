@@ -602,6 +602,42 @@ fn asyncapi_validate_and_convert_work_end_to_end() {
         generated_rs.contains("pub struct LightMeasuredHeaders"),
         "{generated_rs}"
     );
+    assert!(
+        !generated_rs.contains("LightMeasuredMessage"),
+        "envelopes must be opt-in: {generated_rs}"
+    );
+
+    // `--envelopes` emits message envelopes, channel enums, and address helpers.
+    let out_env = dir.path().join("gen-env");
+    let out = run_roas(&[
+        "asyncapi",
+        "generate",
+        "--target",
+        "rust",
+        "--validate",
+        "--envelopes",
+        "--out",
+        out_env.to_str().unwrap(),
+        doc_v3_1.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "asyncapi generate --envelopes failed: {}",
+        stderr_str(&out)
+    );
+    let env_rs = fs::read_to_string(out_env.join("streetlights.rs")).expect("streetlights.rs");
+    assert!(
+        env_rs.contains("pub struct LightMeasuredMessage"),
+        "{env_rs}"
+    );
+    assert!(
+        env_rs.contains("pub enum LightMeasuredChannelMessage"),
+        "{env_rs}"
+    );
+    assert!(
+        env_rs.contains("pub const ADDRESS: &'static str = \"lighting/measured\""),
+        "{env_rs}"
+    );
 
     // `--check` succeeds while up to date
     let out = run_roas(&[

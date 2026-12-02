@@ -1,0 +1,28 @@
+{% block doc %}{% for line in t.doc %}/// {{ line }}
+{% endfor %}{% endblock %}{% block derives %}#[derive({{ t.derives | join(", ") }})]
+{% endblock %}{% block attrs %}{% for a in t.attrs %}{{ a }}
+{% endfor %}{% endblock %}pub struct {{ t.name }} {
+{% block fields %}{% for f in t.fields %}{% include "rust/field.rs.jinja" %}{% endfor %}{% endblock %}}
+{% set p = t.channel_params %}
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl {{ t.name }} {
+    /// AsyncAPI channel address template.
+    pub const TEMPLATE: &'static str = {{ p.template_literal }};
+
+    /// Format the channel address by substituting parameter values.
+    pub fn address(&self) -> String {
+        {{ p.address_expr }}
+    }
+}
+{% if p.default_fields %}
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl Default for {{ t.name }} {
+    fn default() -> Self {
+        Self {
+{% for f in p.default_fields %}            {{ f.name }}: {{ f.expr }},
+{% endfor %}        }
+    }
+}
+{% endif %}{% block trailing %}{% endblock %}

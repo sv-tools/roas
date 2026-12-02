@@ -655,13 +655,26 @@ pub fn scaffold(config: &Config) -> Result<Vec<GeneratedFile>, GenerateError> {
         Target::Rust => rust::entries(config),
         Target::Go => go::entries(config),
     };
-    // Validation renders only when it is on.
-    let unused: &[&str] = if config.validation {
-        &[]
-    } else {
-        &["rust/validate.rs.jinja", "go/validate.go.jinja"]
-    };
-    crate::templates::scaffold(&entries, unused)
+    // Validation and AsyncAPI envelope templates render only when enabled.
+    let mut unused: Vec<&str> = Vec::new();
+    if !config.validation {
+        unused.extend(["rust/validate.rs.jinja", "go/validate.go.jinja"]);
+    }
+    if !config.asyncapi.envelopes {
+        unused.extend([
+            "rust/message_envelope.rs.jinja",
+            "rust/channel_message.rs.jinja",
+            "rust/channel_params.rs.jinja",
+            "rust/param_enum.rs.jinja",
+            "rust/channel_address.rs.jinja",
+            "go/message_envelope.go.jinja",
+            "go/channel_message.go.jinja",
+            "go/channel_params.go.jinja",
+            "go/param_enum.go.jinja",
+            "go/channel_address.go.jinja",
+        ]);
+    }
+    crate::templates::scaffold(&entries, &unused)
 }
 
 #[cfg(test)]

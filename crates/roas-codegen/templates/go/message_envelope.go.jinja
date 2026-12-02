@@ -1,0 +1,15 @@
+{% set env = t.message_envelope %}{% block doc %}{% for line in t.doc %}//{% if line %} {{ line }}{% endif %}
+{% endfor %}{% endblock %}type {{ t.name }} struct {
+{% block fields %}{% for f in t.fields %}{% for line in f.doc %}	//{% if line %} {{ line }}{% endif %}
+{% endfor %}	{{ f.name }} {{ f.ty }}
+{% endfor %}{% endblock %}}
+
+// {{ env.message_name_const }} is the machine-friendly AsyncAPI message name for {{ t.name }}.
+const {{ env.message_name_const }} = {{ env.message_name_literal }}
+{% if env.content_type_const %}
+// {{ env.content_type_const }} is the effective AsyncAPI payload content type for {{ t.name }}.
+const {{ env.content_type_const }} = {{ env.content_type_literal }}
+{% endif %}{% if env.correlation_id_const %}
+// {{ env.correlation_id_const }} is the AsyncAPI correlation ID runtime expression location for {{ t.name }}.
+const {{ env.correlation_id_const }} = {{ env.correlation_id_literal }}
+{% endif %}{% block trailing %}{% endblock %}

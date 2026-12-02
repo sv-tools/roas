@@ -48,8 +48,9 @@ mod write;
 mod yaml_value;
 
 pub use config::{
-    Config, ConfigError, ConfigFile, FieldConfig, GoConfig, GoConfigFile, Layout, RustConfig,
-    RustConfigFile, Substitution, Target, TypeConfig, TypeSpelling, rust_module_name,
+    AsyncApiConfig, AsyncApiConfigFile, Config, ConfigError, ConfigFile, FieldConfig, GoConfig,
+    GoConfigFile, Layout, RustConfig, RustConfigFile, Substitution, Target, TypeConfig,
+    TypeSpelling, rust_module_name,
 };
 pub use diagnostic::{Diagnostic, DiagnosticKind, SchemaId, Severity};
 pub use generate::{
