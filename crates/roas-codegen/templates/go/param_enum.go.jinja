@@ -1,0 +1,7 @@
+{% block doc %}{% for line in t.doc %}//{% if line %} {{ line }}{% endif %}
+{% endfor %}{% endblock %}type {{ t.name }} string
+
+const (
+{% block variants %}{% for v in t.variants %}	{{ v.name }} {{ t.name }} = {{ v.literal }}
+{% endfor %}{% endblock %})
+{% block trailing %}{% endblock %}

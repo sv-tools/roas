@@ -1,0 +1,28 @@
+{% block doc %}{% for line in t.doc %}/// {{ line }}
+{% endfor %}{% endblock %}{% block derives %}#[derive({{ t.derives | join(", ") }})]
+{% endblock %}{% block attrs %}{% for a in t.attrs %}{{ a }}
+{% endfor %}{% endblock %}pub enum {{ t.name }} {
+{% block variants %}{% for v in t.variants %}{% for line in v.doc %}    /// {{ line }}
+{% endfor %}{% for a in v.attrs %}    {{ a }}
+{% endfor %}    {{ v.name }},
+{% endfor %}{% endblock %}}
+
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl {{ t.name }} {
+    /// Wire string representation of this parameter value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+{% for v in t.variants %}            Self::{{ v.name }} => {{ v.literal }},
+{% endfor %}        }
+    }
+}
+
+{% for a in t.cfg %}{{ a }}
+{% endfor %}#[allow(deprecated)]
+impl std::fmt::Display for {{ t.name }} {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+{% block trailing %}{% endblock %}

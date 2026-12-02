@@ -145,6 +145,17 @@ pub struct GoConfigFile {
     pub file: Option<String>,
 }
 
+/// AsyncAPI settings as a file may state them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AsyncApiConfigFile {
+    /// Emit pure in-memory message envelopes, channel message enums, and
+    /// channel address/parameter helpers alongside schema types. Default
+    /// `false`.
+    pub envelopes: Option<bool>,
+}
+
 /// What a configuration file may say. Everything optional; nothing
 /// validated beyond the shape.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -163,6 +174,7 @@ pub struct ConfigFile {
     pub template_dir: Option<PathBuf>,
     pub rust: RustConfigFile,
     pub go: GoConfigFile,
+    pub asyncapi: AsyncApiConfigFile,
     /// Keyed by `format` name or by component name.
     pub substitutions: BTreeMap<String, Substitution>,
     pub types: BTreeMap<String, TypeConfig>,
@@ -223,6 +235,7 @@ impl ConfigFile {
         self.rust.derives.extend(over.rust.derives);
         self.go.package = over.go.package.or(self.go.package);
         self.go.file = over.go.file.or(self.go.file);
+        self.asyncapi.envelopes = over.asyncapi.envelopes.or(self.asyncapi.envelopes);
         for (name, substitution) in over.substitutions {
             match self.substitutions.entry(name) {
                 Entry::Occupied(mut entry) => entry.get_mut().merge(substitution),
@@ -287,6 +300,9 @@ impl ConfigFile {
                     }
                     None => "types".to_owned(),
                 },
+            },
+            asyncapi: AsyncApiConfig {
+                envelopes: self.asyncapi.envelopes.unwrap_or(false),
             },
             substitutions: self.substitutions,
             types: self.types,
@@ -383,6 +399,15 @@ pub struct GoConfig {
     pub file: String,
 }
 
+/// AsyncAPI settings, resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct AsyncApiConfig {
+    /// Emit pure in-memory message envelopes, channel message enums, and
+    /// channel address/parameter helpers alongside schema types.
+    pub envelopes: bool,
+}
+
 /// What generation consumes. Fully resolved: no `Option` where the
 /// generator needs an answer, no `Deserialize`, no `Default` — obtained
 /// only through [`ConfigFile::build`].
@@ -404,6 +429,7 @@ pub struct Config {
     pub template_dir: Option<PathBuf>,
     pub rust: RustConfig,
     pub go: GoConfig,
+    pub asyncapi: AsyncApiConfig,
     pub substitutions: BTreeMap<String, Substitution>,
     pub types: BTreeMap<String, TypeConfig>,
 }

@@ -7,7 +7,7 @@ Generates Rust and Go types from OpenAPI descriptions (2.0 to 3.2) and AsyncAPI 
 
 A description goes in, is version-detected, parsed, normalized (to OpenAPI 3.2 or AsyncAPI 3.1) and validated; every schema is lowered to a language-neutral representation where the hard decisions are already made; and a backend renders it, in Rust or in Go.
 
-For AsyncAPI descriptions, use the `roas_codegen::asyncapi` module (`AsyncApiDocument::parse`, `validate`, `generate`, `render`, `template_context`), which collects types from `components.schemas` as well as inline message `payload` and `headers` schemas (with `Message.traits` applied) and supports AsyncAPI Schema, JSON Schema draft-07, and OpenAPI 3.0 `MultiFormatSchema` entries.
+For AsyncAPI descriptions, use the `roas_codegen::asyncapi` module (`AsyncApiDocument::parse`, `validate`, `generate`, `render`, `template_context`), which collects types from `components.schemas` as well as inline message `payload` and `headers` schemas (with `Message.traits` applied) and supports AsyncAPI Schema, JSON Schema draft-07, and OpenAPI 3.0 `MultiFormatSchema` entries. Setting `[asyncapi] envelopes = true` (or `roas asyncapi generate --envelopes`) also emits pure in-memory message envelopes (`<Msg>Message` with `headers`/`payload` fields and `MESSAGE_NAME`/`CONTENT_TYPE`/`CORRELATION_ID_LOCATION` metadata), channel message enums (`<Channel>ChannelMessage`), and channel address/parameter helpers (`<Channel>Params`, parameter string enums, and static address constants) without imposing a broker wire format.
 
 ## Quick start
 
@@ -207,6 +207,12 @@ The defaults include one another by plain name, so an override of an included te
 | `rust/object_only.rs.jinja` (a closed struct) | `object_only` |
 | `rust/catch_all.rs.jinja` (a struct with a catch-all) | `catch_all` |
 | `rust/string_only.rs.jinja` (a string enum) | `string_only` |
+| `rust/message_envelope.rs.jinja`, `rust/channel_params.rs.jinja` (with `asyncapi.envelopes`) | `doc`, `derives`, `attrs`, `fields`, `trailing` |
+| `rust/channel_message.rs.jinja`, `rust/param_enum.rs.jinja` (with `asyncapi.envelopes`) | `doc`, `derives`, `attrs`, `variants`, `trailing` |
+| `rust/channel_address.rs.jinja` (with `asyncapi.envelopes`) | `doc`, `attrs`, `trailing` |
+| `go/message_envelope.go.jinja`, `go/channel_params.go.jinja` (with `asyncapi.envelopes`) | `doc`, `fields`, `trailing` |
+| `go/channel_message.go.jinja`, `go/param_enum.go.jinja` (with `asyncapi.envelopes`) | `doc`, `variants`, `trailing` |
+| `go/channel_address.go.jinja` (with `asyncapi.envelopes`) | `doc`, `trailing` |
 
 `scaffold` (or `roas openapi generate --dump-scaffold DIR`) writes these blocks for one target, layout and `validation` as a template directory to start from: every default that run renders, included ones too (those declaring no blocks as well, to be replaced whole), at the path its override takes, extending the default and filling each block with `{{ super() }}`, plus the manifest. Unchanged, it renders exactly the defaults; edit the blocks you want and delete the rest.
 

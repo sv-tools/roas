@@ -6,9 +6,9 @@ use crate::config::{Config, FieldConfig, Layout, TypeConfig};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, SchemaId, Severity};
 use crate::front::{Constraints, FloatWidth, IntWidth};
 use crate::generate::GenerateError;
-use crate::ir::{Additional, Ir, TypeDef, TypeKind, TypeRef};
+use crate::ir::{Additional, AddressSegment, Ir, TypeDef, TypeKind, TypeRef};
 use crate::rust::attrs::{cfg_gates, check_container_attrs, check_field_attrs, serde_aliases};
-use crate::rust::naming::{Allocator, legal, pascal, snake};
+use crate::rust::naming::{Allocator, legal, pascal, screaming_snake, snake};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -102,6 +102,53 @@ pub(crate) struct BranchView {
     pub doc: Vec<String>,
 }
 
+/// View data for `kind = "message_envelope"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MessageEnvelopeView {
+    pub message_name_literal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type_literal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_id_literal: Option<String>,
+}
+
+/// One `From<Msg>` impl on a Rust channel message enum.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelFromImplView {
+    pub variant_name: String,
+    pub ty: String,
+}
+
+/// View data for `kind = "channel_message"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelMessageView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_literal: Option<String>,
+    pub from_impls: Vec<ChannelFromImplView>,
+}
+
+/// One field initializer in `impl Default` for `kind = "channel_params"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DefaultFieldView {
+    pub name: String,
+    pub expr: String,
+}
+
+/// View data for `kind = "channel_params"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelParamsView {
+    pub template_literal: String,
+    pub address_expr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_fields: Option<Vec<DefaultFieldView>>,
+}
+
+/// View data for `kind = "channel_address"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelAddressView {
+    pub address_literal: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TypeView {
     /// `struct`, `enum`, `union_tagged`, `union_open`, `composed_open`,
@@ -158,6 +205,14 @@ pub(crate) struct TypeView {
     /// written to, below the module's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_envelope: Option<MessageEnvelopeView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_message: Option<ChannelMessageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_params: Option<ChannelParamsView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_address: Option<ChannelAddressView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -287,22 +342,37 @@ pub(crate) fn build(ir: &Ir, config: &Config, source: &str) -> Result<Built, Gen
         assign_files(&mut types);
         config.rust.module.clone()
     });
-    let mut dependencies = vec![
-        RustDependency {
-            name: "serde".into(),
-            features: vec!["derive".into()],
-        },
-        RustDependency {
-            name: "serde_json".into(),
-            // Validation compares a decoded number with a bound read
-            // exactly: the decoder must read it exactly too.
-            features: if builder.config.validation {
-                vec!["raw_value".into(), "float_roundtrip".into()]
-            } else {
-                vec!["raw_value".into()]
+    let uses_serde = types.is_empty()
+        || types.iter().any(|t| {
+            !matches!(
+                t.kind,
+                "message_envelope"
+                    | "channel_message"
+                    | "channel_params"
+                    | "param_enum"
+                    | "channel_address"
+            )
+        });
+    let mut dependencies = if uses_serde {
+        vec![
+            RustDependency {
+                name: "serde".into(),
+                features: vec!["derive".into()],
             },
-        },
-    ];
+            RustDependency {
+                name: "serde_json".into(),
+                // Validation compares a decoded number with a bound read
+                // exactly: the decoder must read it exactly too.
+                features: if builder.config.validation {
+                    vec!["raw_value".into(), "float_roundtrip".into()]
+                } else {
+                    vec!["raw_value".into()]
+                },
+            },
+        ]
+    } else {
+        Vec::new()
+    };
     // A checked `pattern` is matched with `regex`.
     if uses_regex {
         dependencies.push(RustDependency {
@@ -319,7 +389,11 @@ pub(crate) fn build(ir: &Ir, config: &Config, source: &str) -> Result<Built, Gen
         }
     }
     dependencies.sort();
-    let imports = vec!["use serde::{Deserialize, Serialize};".to_owned()];
+    let imports = if uses_serde {
+        vec!["use serde::{Deserialize, Serialize};".to_owned()]
+    } else {
+        Vec::new()
+    };
     Ok(Built {
         file: FileView {
             template_api: crate::templates::TEMPLATE_API,
@@ -510,6 +584,9 @@ impl Builder<'_> {
                 .and_then(|t| t.rename.clone())
             {
                 Some(rename) => rename,
+                None if matches!(def.kind, TypeKind::ChannelAddress(_)) => {
+                    screaming_snake(&def.suggested_name)
+                }
                 None => pascal(&def.suggested_name),
             };
             let name = allocator.allocate(legal(base));
@@ -825,6 +902,10 @@ impl Builder<'_> {
             others_ty: None,
             cfg,
             file: None,
+            message_envelope: None,
+            channel_message: None,
+            channel_params: None,
+            channel_address: None,
         };
         let result = self.fill_kind(def, &mut view)?;
         if !result {
@@ -1158,6 +1239,207 @@ impl Builder<'_> {
                     view.attrs.push("#[serde(transparent)]".to_owned());
                 }
             }
+            TypeKind::MessageEnvelope(m) => {
+                view.kind = "message_envelope";
+                view.derives
+                    .retain(|d| d != "Serialize" && d != "Deserialize");
+                if let Some(headers) = &m.headers {
+                    let ty = self.spell(headers)?;
+                    view.fields.push(FieldView {
+                        name: "headers".to_owned(),
+                        raw_name: "headers".to_owned(),
+                        ty,
+                        doc: vec!["Application headers for this message.".to_owned()],
+                        attrs: Vec::new(),
+                        cfg: Vec::new(),
+                    });
+                }
+                if let Some(payload) = &m.payload {
+                    let ty = self.spell(payload)?;
+                    view.fields.push(FieldView {
+                        name: "payload".to_owned(),
+                        raw_name: "payload".to_owned(),
+                        ty,
+                        doc: vec!["Payload for this message.".to_owned()],
+                        attrs: Vec::new(),
+                        cfg: Vec::new(),
+                    });
+                }
+                view.message_envelope = Some(MessageEnvelopeView {
+                    message_name_literal: format!("{:?}", m.message_name),
+                    content_type_literal: m.content_type.as_ref().map(|ct| format!("{ct:?}")),
+                    correlation_id_literal: m
+                        .correlation_id_location
+                        .as_ref()
+                        .map(|loc| format!("{loc:?}")),
+                });
+            }
+            TypeKind::ChannelMessage(c) => {
+                view.kind = "channel_message";
+                view.derives
+                    .retain(|d| d != "Serialize" && d != "Deserialize");
+                let mut allocator = Allocator::default();
+                let mut ty_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for variant in &c.variants {
+                    let vname = allocator.allocate(legal(pascal(&variant.suggested_name)));
+                    let ty = self.names[&variant.ty].clone();
+                    *ty_counts.entry(ty.clone()).or_insert(0) += 1;
+                    view.variants.push(VariantView {
+                        name: vname,
+                        value: variant.key.clone(),
+                        ty: ty.clone(),
+                        doc: Vec::new(),
+                        attrs: Vec::new(),
+                        cfg: Vec::new(),
+                        literal: format!("{ty}::MESSAGE_NAME"),
+                        synthetic: false,
+                        pattern: String::new(),
+                    });
+                }
+                let from_impls = view
+                    .variants
+                    .iter()
+                    .filter(|v| ty_counts.get(&v.ty).copied().unwrap_or(0) == 1)
+                    .map(|v| ChannelFromImplView {
+                        variant_name: v.name.clone(),
+                        ty: v.ty.clone(),
+                    })
+                    .collect();
+                view.channel_message = Some(ChannelMessageView {
+                    address_literal: c.address.as_ref().map(|a| format!("{a:?}")),
+                    from_impls,
+                });
+            }
+            TypeKind::ChannelParams(p) => {
+                view.kind = "channel_params";
+                view.derives
+                    .retain(|d| d != "Serialize" && d != "Deserialize");
+                view.derives.extend(["Eq".to_owned(), "Hash".to_owned()]);
+                let mut allocator = Allocator::default();
+                let mut field_names: Vec<(String, Option<SchemaId>)> = Vec::new();
+                for field in &p.fields {
+                    let name =
+                        allocator.allocate(legal(snake(std::slice::from_ref(&field.raw_name))));
+                    let ty = match &field.enum_ty {
+                        Some(id) => self.names[id].clone(),
+                        None => "String".to_owned(),
+                    };
+                    let doc = Self::doc(
+                        field.description.as_deref(),
+                        None,
+                        false,
+                        false,
+                        &Constraints::default(),
+                    );
+                    view.fields.push(FieldView {
+                        name: name.clone(),
+                        raw_name: field.raw_name.clone(),
+                        ty,
+                        doc,
+                        attrs: Vec::new(),
+                        cfg: Vec::new(),
+                    });
+                    field_names.push((name, field.enum_ty.clone()));
+                }
+                let mut fmt_str = String::new();
+                let mut fmt_args = Vec::new();
+                for seg in &p.segments {
+                    match seg {
+                        AddressSegment::Literal(lit) => {
+                            for ch in lit.chars() {
+                                match ch {
+                                    '{' => fmt_str.push_str("{{"),
+                                    '}' => fmt_str.push_str("}}"),
+                                    other => fmt_str.push(other),
+                                }
+                            }
+                        }
+                        AddressSegment::Param(idx) => {
+                            fmt_str.push_str("{}");
+                            let (fname, enum_ty) = &field_names[*idx];
+                            if enum_ty.is_some() {
+                                fmt_args.push(format!("self.{fname}.as_str()"));
+                            } else {
+                                fmt_args.push(format!("self.{fname}"));
+                            }
+                        }
+                    }
+                }
+                let address_expr = if fmt_args.is_empty() {
+                    format!("{fmt_str:?}.to_owned()")
+                } else {
+                    format!("format!({fmt_str:?}, {})", fmt_args.join(", "))
+                };
+                let default_fields =
+                    if !p.fields.is_empty() && p.fields.iter().all(|f| f.default.is_some()) {
+                        let mut inits = Vec::with_capacity(p.fields.len());
+                        let mut ok = true;
+                        for (field, (fname, enum_ty)) in p.fields.iter().zip(&field_names) {
+                            let def_val = field.default.as_deref().expect("checked");
+                            if let Some(enum_id) = enum_ty {
+                                if let Some(TypeKind::ParamEnum(values)) =
+                                    self.ir.types.get(enum_id).map(|d| &d.kind)
+                                    && let Some(vname) = param_enum_variant_name(values, def_val)
+                                {
+                                    inits.push(DefaultFieldView {
+                                        name: fname.clone(),
+                                        expr: format!("{}::{vname}", self.names[enum_id]),
+                                    });
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                inits.push(DefaultFieldView {
+                                    name: fname.clone(),
+                                    expr: format!("{def_val:?}.to_owned()"),
+                                });
+                            }
+                        }
+                        ok.then_some(inits)
+                    } else {
+                        None
+                    };
+                view.channel_params = Some(ChannelParamsView {
+                    template_literal: format!("{:?}", p.template),
+                    address_expr,
+                    default_fields,
+                });
+            }
+            TypeKind::ParamEnum(values) => {
+                view.kind = "param_enum";
+                view.derives
+                    .retain(|d| d != "Serialize" && d != "Deserialize");
+                view.derives
+                    .extend(["Copy".to_owned(), "Eq".to_owned(), "Hash".to_owned()]);
+                let mut allocator = Allocator::default();
+                for value in values {
+                    let base = if value.trim().is_empty() {
+                        "Empty".to_owned()
+                    } else {
+                        pascal(std::slice::from_ref(value))
+                    };
+                    let vname = allocator.allocate(legal(base));
+                    view.variants.push(VariantView {
+                        name: vname,
+                        value: value.clone(),
+                        ty: String::new(),
+                        doc: Vec::new(),
+                        attrs: Vec::new(),
+                        cfg: Vec::new(),
+                        literal: format!("{value:?}"),
+                        synthetic: false,
+                        pattern: String::new(),
+                    });
+                }
+            }
+            TypeKind::ChannelAddress(addr) => {
+                view.kind = "channel_address";
+                view.derives.clear();
+                view.channel_address = Some(ChannelAddressView {
+                    address_literal: format!("{addr:?}"),
+                });
+            }
         }
         Ok(true)
     }
@@ -1183,6 +1465,24 @@ impl Builder<'_> {
         }
         Ok(out)
     }
+}
+
+/// Resolve the Rust variant name for a `ParamEnum` value using the exact same
+/// allocation sequence as `TypeKind::ParamEnum`.
+fn param_enum_variant_name(values: &[String], target: &str) -> Option<String> {
+    let mut allocator = Allocator::default();
+    for value in values {
+        let base = if value.trim().is_empty() {
+            "Empty".to_owned()
+        } else {
+            pascal(std::slice::from_ref(value))
+        };
+        let vname = allocator.allocate(legal(base));
+        if value == target {
+            return Some(vname);
+        }
+    }
+    None
 }
 
 /// `text` as a Markdown code span, fenced by more backticks than any run

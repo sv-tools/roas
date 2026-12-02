@@ -15,7 +15,7 @@ use crate::generate::GenerateError;
 use crate::go::naming::{
     comment_text, exported, is_exported_ident, is_tag_key, quote, tag_name_ok,
 };
-use crate::ir::{Additional, Ir, TypeDef, TypeKind, TypeRef};
+use crate::ir::{Additional, AddressSegment, Ir, TypeDef, TypeKind, TypeRef};
 use crate::rust::naming::Allocator;
 use crate::rust::view::{constraint_notes, select_check};
 use serde::Serialize;
@@ -249,6 +249,44 @@ pub(crate) struct BranchView {
     pub ty: String,
 }
 
+/// View data for `kind = "message_envelope"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MessageEnvelopeView {
+    pub message_name_const: String,
+    pub message_name_literal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type_const: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type_literal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_id_const: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_id_literal: Option<String>,
+}
+
+/// View data for `kind = "channel_message"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelMessageView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_const: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_literal: Option<String>,
+}
+
+/// View data for `kind = "channel_params"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelParamsView {
+    pub template_const: String,
+    pub template_literal: String,
+    pub address_expr: String,
+}
+
+/// View data for `kind = "channel_address"`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChannelAddressView {
+    pub address_literal: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TypeView {
     /// `struct`, `enum`, `union_tagged`, `union_open`, `composed_open`,
@@ -306,6 +344,14 @@ pub(crate) struct TypeView {
     /// written to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_envelope: Option<MessageEnvelopeView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_message: Option<ChannelMessageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_params: Option<ChannelParamsView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_address: Option<ChannelAddressView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1218,6 +1264,10 @@ impl Builder<'_> {
             validate: None,
             validate_null: Vec::new(),
             file: None,
+            message_envelope: None,
+            channel_message: None,
+            channel_params: None,
+            channel_address: None,
         };
         if !self.fill_kind(def, &mut view)? {
             return Ok(None);
@@ -1536,6 +1586,204 @@ impl Builder<'_> {
                 } else {
                     "newtype"
                 };
+            }
+            TypeKind::MessageEnvelope(m) => {
+                view.kind = "message_envelope";
+                if let Some(headers) = &m.headers {
+                    let ty = self.spell(headers)?;
+                    view.fields.push(FieldView {
+                        name: "Headers".to_owned(),
+                        raw_name: "headers".to_owned(),
+                        literal: quote("headers"),
+                        ty,
+                        tag: String::new(),
+                        doc: vec!["Headers holds application headers for this message.".to_owned()],
+                        non_null: false,
+                        required_index: None,
+                        catch_all: false,
+                        present: String::new(),
+                    });
+                }
+                if let Some(payload) = &m.payload {
+                    let ty = self.spell(payload)?;
+                    view.fields.push(FieldView {
+                        name: "Payload".to_owned(),
+                        raw_name: "payload".to_owned(),
+                        literal: quote("payload"),
+                        ty,
+                        tag: String::new(),
+                        doc: vec!["Payload holds the payload for this message.".to_owned()],
+                        non_null: false,
+                        required_index: None,
+                        catch_all: false,
+                        present: String::new(),
+                    });
+                }
+                let message_name_const = self.package_names.allocate(format!("{}Name", view.name));
+                let (content_type_const, content_type_literal) = match &m.content_type {
+                    Some(ct) => (
+                        Some(
+                            self.package_names
+                                .allocate(format!("{}ContentType", view.name)),
+                        ),
+                        Some(quote(ct)),
+                    ),
+                    None => (None, None),
+                };
+                let (correlation_id_const, correlation_id_literal) =
+                    match &m.correlation_id_location {
+                        Some(loc) => (
+                            Some(
+                                self.package_names
+                                    .allocate(format!("{}CorrelationIdLocation", view.name)),
+                            ),
+                            Some(quote(loc)),
+                        ),
+                        None => (None, None),
+                    };
+                view.message_envelope = Some(MessageEnvelopeView {
+                    message_name_const,
+                    message_name_literal: quote(&m.message_name),
+                    content_type_const,
+                    content_type_literal,
+                    correlation_id_const,
+                    correlation_id_literal,
+                });
+            }
+            TypeKind::ChannelMessage(c) => {
+                view.kind = "channel_message";
+                let mut methods = Allocator::default();
+                for reserved in ["MessageName", "Value"] {
+                    methods.reserve(reserved);
+                }
+                if self.config.validation {
+                    methods.reserve("Validate");
+                }
+                for variant in &c.variants {
+                    let base = exported(&variant.suggested_name);
+                    let accessor = methods.allocate(format!("As{base}"));
+                    let constructor = self
+                        .package_names
+                        .allocate(format!("{}From{base}", view.name));
+                    let ty = self.names[&variant.ty].clone();
+                    view.variants.push(VariantView {
+                        name: base,
+                        value: variant.key.clone(),
+                        literal: quote(&variant.key),
+                        ty,
+                        accessor,
+                        constructor,
+                        synthetic: false,
+                        cases: quote(&variant.message_name),
+                    });
+                }
+                let (address_const, address_literal) = match &c.address {
+                    Some(addr) => {
+                        let stem = view.name.strip_suffix("Message").unwrap_or(&view.name);
+                        let const_name = self.package_names.allocate(format!("{stem}Address"));
+                        (Some(const_name), Some(quote(addr)))
+                    }
+                    None => (None, None),
+                };
+                view.channel_message = Some(ChannelMessageView {
+                    address_const,
+                    address_literal,
+                });
+            }
+            TypeKind::ChannelParams(p) => {
+                view.kind = "channel_params";
+                let mut fields = Allocator::default();
+                fields.reserve("Address");
+                if self.config.validation {
+                    fields.reserve("Validate");
+                }
+                let mut field_info: Vec<(String, bool)> = Vec::new();
+                for field in &p.fields {
+                    let name = fields.allocate(exported(std::slice::from_ref(&field.raw_name)));
+                    let ty = match &field.enum_ty {
+                        Some(id) => self.names[id].clone(),
+                        None => "string".to_owned(),
+                    };
+                    let doc = field
+                        .description
+                        .as_deref()
+                        .map(|d| {
+                            d.trim()
+                                .lines()
+                                .map(|l| comment_text(l.trim_end()))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    view.fields.push(FieldView {
+                        name: name.clone(),
+                        raw_name: field.raw_name.clone(),
+                        literal: quote(&field.raw_name),
+                        ty,
+                        tag: String::new(),
+                        doc,
+                        non_null: false,
+                        required_index: None,
+                        catch_all: false,
+                        present: String::new(),
+                    });
+                    field_info.push((name, field.enum_ty.is_some()));
+                }
+                let mut parts = Vec::new();
+                for seg in &p.segments {
+                    match seg {
+                        AddressSegment::Literal(lit) => parts.push(quote(lit)),
+                        AddressSegment::Param(idx) => {
+                            let (fname, is_enum) = &field_info[*idx];
+                            if *is_enum {
+                                parts.push(format!("string(v.{fname})"));
+                            } else {
+                                parts.push(format!("v.{fname}"));
+                            }
+                        }
+                    }
+                }
+                let address_expr = if parts.is_empty() {
+                    quote("")
+                } else {
+                    parts.join(" + ")
+                };
+                let template_const = self
+                    .package_names
+                    .allocate(format!("{}Template", view.name));
+                view.channel_params = Some(ChannelParamsView {
+                    template_const,
+                    template_literal: quote(&p.template),
+                    address_expr,
+                });
+            }
+            TypeKind::ParamEnum(values) => {
+                view.kind = "param_enum";
+                for value in values {
+                    let suffix = if value.trim().is_empty() {
+                        "Empty".to_owned()
+                    } else {
+                        exported(std::slice::from_ref(value))
+                    };
+                    let const_name = self
+                        .package_names
+                        .allocate(format!("{}{suffix}", view.name));
+                    view.variants.push(VariantView {
+                        name: const_name,
+                        value: value.clone(),
+                        literal: quote(value),
+                        ty: String::new(),
+                        accessor: String::new(),
+                        constructor: String::new(),
+                        synthetic: false,
+                        cases: String::new(),
+                    });
+                }
+            }
+            TypeKind::ChannelAddress(addr) => {
+                view.kind = "channel_address";
+                view.channel_address = Some(ChannelAddressView {
+                    address_literal: quote(addr),
+                });
             }
         }
         Ok(true)

@@ -990,7 +990,7 @@ pub(crate) fn body(
     opted_out: bool,
     cx: &mut Context<'_>,
 ) -> Option<Vec<String>> {
-    if view.kind == "alias" {
+    if matches!(view.kind, "alias" | "channel_address") {
         return None;
     }
     let mut out = Vec::new();
@@ -1420,7 +1420,69 @@ pub(crate) fn body(
             };
             recurse(inner, At { e: target, ..own }, 0, &mut out, cx);
         }
-        TypeKind::Extern => {}
+        TypeKind::MessageEnvelope(m) => {
+            if let Some(headers) = &m.headers
+                && (cx.validates)(headers)
+            {
+                if matches!(headers, TypeRef::Nullable(_)) {
+                    out.push(
+                        "if v.Headers != nil { (*v.Headers).validateInto(childPointer(pointer, \"headers\"), r) }"
+                            .to_owned(),
+                    );
+                } else {
+                    out.push(
+                        "v.Headers.validateInto(childPointer(pointer, \"headers\"), r)".to_owned(),
+                    );
+                }
+            }
+            if let Some(payload) = &m.payload
+                && (cx.validates)(payload)
+            {
+                if matches!(payload, TypeRef::Nullable(_)) {
+                    out.push(
+                        "if v.Payload != nil { (*v.Payload).validateInto(childPointer(pointer, \"payload\"), r) }"
+                            .to_owned(),
+                    );
+                } else {
+                    out.push(
+                        "v.Payload.validateInto(childPointer(pointer, \"payload\"), r)".to_owned(),
+                    );
+                }
+            }
+        }
+        TypeKind::ChannelMessage(_) => {
+            out.push(
+                "if v.value == nil { r.violation(pointer, \"holds no message variant\"); return }"
+                    .to_owned(),
+            );
+            for variant_view in &view.variants {
+                out.push(format!(
+                    "if x, ok := v.{}(); ok {{ x.validateInto(pointer, r) }}",
+                    variant_view.accessor
+                ));
+            }
+        }
+        TypeKind::ChannelParams(p) => {
+            for (field, field_view) in p.fields.iter().zip(&view.fields) {
+                if field.enum_ty.is_some() {
+                    out.push(format!(
+                        "v.{}.validateInto(childPointer(pointer, {}), r)",
+                        field_view.name,
+                        lit(&field.raw_name),
+                    ));
+                }
+            }
+        }
+        TypeKind::ParamEnum(_) => {
+            if !view.variants.is_empty() {
+                let cases: Vec<&str> = view.variants.iter().map(|v| v.name.as_str()).collect();
+                out.push(format!(
+                    "switch v {{ case {}: default: r.violation(pointer, fmt.Sprintf(\"%q is not one of the allowed parameter values\", v)) }}",
+                    cases.join(", ")
+                ));
+            }
+        }
+        TypeKind::ChannelAddress(_) | TypeKind::Extern => {}
     }
     // Every generated type counts its depth, and a raw holder its branches:
     // a raw holder decodes each projection afresh, so nothing else bounds

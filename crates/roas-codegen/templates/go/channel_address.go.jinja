@@ -1,0 +1,3 @@
+{% block doc %}{% for line in t.doc %}//{% if line %} {{ line }}{% endif %}
+{% endfor %}{% endblock %}const {{ t.name }} = {{ t.channel_address.address_literal }}
+{% block trailing %}{% endblock %}

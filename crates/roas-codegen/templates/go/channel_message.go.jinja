@@ -1,0 +1,28 @@
+{% set ch = t.channel_message %}{% if ch.address_const %}// {{ ch.address_const }} is the static AsyncAPI channel address for {{ t.name }}.
+const {{ ch.address_const }} = {{ ch.address_literal }}
+
+{% endif %}{% block doc %}{% for line in t.doc %}//{% if line %} {{ line }}{% endif %}
+{% endfor %}{% endblock %}type {{ t.name }} struct {
+	key         string
+	messageName string
+	value       any
+}
+
+// MessageName returns the machine-friendly AsyncAPI name of the held message,
+// or an empty string for the zero value.
+func (u {{ t.name }}) MessageName() string { return u.messageName }
+
+// Value returns the held message envelope, or nil for the zero value.
+func (u {{ t.name }}) Value() any { return u.value }
+{% block variants %}{% for v in t.variants %}
+// {{ v.accessor }} returns the message when it is the {{ v.literal }} variant.
+func (u {{ t.name }}) {{ v.accessor }}() ({{ v.ty }}, bool) {
+	v, ok := u.value.({{ v.ty }})
+	return v, ok && u.key == {{ v.literal }}
+}
+
+// {{ v.constructor }} wraps v as the {{ v.literal }} message on this channel.
+func {{ v.constructor }}(v {{ v.ty }}) {{ t.name }} {
+	return {{ t.name }}{key: {{ v.literal }}, messageName: {{ v.cases }}, value: v}
+}
+{% endfor %}{% endblock %}{% block trailing %}{% endblock %}

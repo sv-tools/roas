@@ -1,0 +1,4 @@
+{% block doc %}{% for line in t.doc %}/// {{ line }}
+{% endfor %}{% endblock %}{% block attrs %}{% for a in t.attrs %}{{ a }}
+{% endfor %}{% endblock %}pub const {{ t.name }}: &'static str = {{ t.channel_address.address_literal }};
+{% block trailing %}{% endblock %}

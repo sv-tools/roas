@@ -354,7 +354,14 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 TypeKind::Newtype(ty) | TypeKind::Alias(ty) => rewrite(ty, &unions, None),
-                TypeKind::ComposedOpen(_) | TypeKind::StringEnum(_) | TypeKind::Extern => {}
+                TypeKind::ComposedOpen(_)
+                | TypeKind::StringEnum(_)
+                | TypeKind::MessageEnvelope(_)
+                | TypeKind::ChannelMessage(_)
+                | TypeKind::ChannelParams(_)
+                | TypeKind::ParamEnum(_)
+                | TypeKind::ChannelAddress(_)
+                | TypeKind::Extern => {}
             }
         }
     }
@@ -411,7 +418,13 @@ impl<'a> Lowerer<'a> {
                         | TypeKind::ComposedOpen(branches) => {
                             inner.extend(branches.iter().map(|b| &b.ty))
                         }
-                        TypeKind::StringEnum(_) | TypeKind::Extern => {}
+                        TypeKind::StringEnum(_)
+                        | TypeKind::MessageEnvelope(_)
+                        | TypeKind::ChannelMessage(_)
+                        | TypeKind::ChannelParams(_)
+                        | TypeKind::ParamEnum(_)
+                        | TypeKind::ChannelAddress(_)
+                        | TypeKind::Extern => {}
                     }
                     if let TypeKind::Struct(s) = &def.kind {
                         inner.extend(s.patterns.iter().filter_map(|p| p.branch()).map(|b| &b.ty));
