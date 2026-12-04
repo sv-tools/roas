@@ -40,9 +40,9 @@ jobs:
     needs: Checks
     # For a publishable `roas-cli` tag, `AttachRoasCliBinaries` creates the
     # single draft release atomically with all prebuilt tarballs attached.
-    # Creating an empty draft here and appending later fails once a repo has
-    # >100 releases (draft lookup in `action-gh-release` misses the first draft
-    # and creates a duplicate draft).
+    # Creating an empty draft here and appending later can mint a duplicate
+    # draft if GitHub's REST releases list lags behind draft creation when
+    # `action-gh-release` looks up the first draft.
     if: ${{ !(needs.Checks.outputs.tag-package == 'roas-cli' && contains(fromJSON(needs.Checks.outputs.publish), 'roas-cli')) }}
     runs-on: ubuntu-latest
     permissions:
