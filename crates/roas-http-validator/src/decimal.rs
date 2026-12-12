@@ -278,9 +278,13 @@ impl Decimal {
     /// document the schema will judge — without a detour through `f64`,
     /// which is the detour that loses everything.
     pub(crate) fn into_value(self) -> serde_json::Value {
-        // `Display` writes a well-formed JSON number, which is what the
-        // constructor requires of its caller.
-        serde_json::Value::Number(serde_json::Number::from_string_unchecked(self.to_string()))
+        // `Display` writes a well-formed JSON number, so parsing it back
+        // into `serde_json::Number` (with `arbitrary_precision`) preserves
+        // the exact literal without routing through `f64`.
+        serde_json::Value::Number(
+            serde_json::from_str(&self.to_string())
+                .expect("Decimal Display always emits a valid JSON number"),
+        )
     }
 }
 
