@@ -55,7 +55,7 @@ jobs:
       # Mint a draft GitHub Release for the non-`roas-cli` tag that
       # triggered this run.
       - name: Create draft GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           # The repo carries multiple crates with their own tags; don't
@@ -306,7 +306,7 @@ jobs:
             artifacts/roas-${{ needs.Checks.outputs.tag-version }}-*.tar.gz
 
       - name: Create draft Release with prebuilt binaries
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # The cosign bundle rides along with the tarballs so consumers
           # don't have to fetch it from a separate location. SLSA
